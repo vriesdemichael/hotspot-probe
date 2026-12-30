@@ -669,7 +669,7 @@ fn measure(
     let mut proxied = 0;
     let mut logged_failures = 0;
     let mut checked = Instant::now();
-    let mut noted = Instant::now();
+    let (mut noted, mut cleaned) = (Instant::now(), Instant::now());
     // When each was first seen, and whether the question was put here already.
     let mut asked: HashMap<String, (Instant, bool)> = HashMap::new();
     let mut waiting: Vec<String> = Vec::new();
@@ -699,11 +699,14 @@ fn measure(
                     meters.collect(|_| None);
                     return Ok(());
                 };
-                {
-                    let known = |id: &names::Connection| redirect.as_ref().and_then(|d| d.known(id));
-                    note_usage(l, &gate, &meters, known);
-                    l.flush(&gate.all())
+                note_usage(l, &gate, &meters, |id| redirect.as_ref().and_then(|d| d.known(id)));
+                l.flush(&gate.all())?;
+                // It may run for weeks.
+                if cleaned.elapsed() > Duration::from_secs(3600) {
+                    cleaned = Instant::now();
+                    l.remove_old(log::KEEP_DAYS)?;
                 }
+                Ok(())
             });
             if let Err(e) = outcome
                 && !std::mem::replace(&mut trouble, true)

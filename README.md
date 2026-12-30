@@ -53,7 +53,8 @@ remembered per device. `test` is for one phone in your own hand: it does not ask
 
 ### Look through it
 
-`share` keeps what it sees for 7 days, on this PC only (`--no-log` turns that off). None of this needs
+`share` keeps what it sees for 7 days, on this PC only (`--no-log` turns that off). Older days are deleted while the
+hotspot is on and whenever you look at the log. None of this needs
 administrator, and it works while the hotspot is on in another window:
 
 ```powershell

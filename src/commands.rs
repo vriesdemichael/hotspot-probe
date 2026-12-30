@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::devices::{All, Choice, DEVICES, find, tidy};
 use crate::divert::{self, DIVERTS, Rule};
 use crate::hotspot::Res;
-use crate::log::{Log, now, period};
+use crate::log::{KEEP_DAYS, Log, now, period};
 use crate::server::{Head, read_head, respond};
 use crate::store::Store;
 use crate::view::{self, Filter};
@@ -23,6 +23,14 @@ const MAX_BODY: u64 = 64 * 1024;
 
 pub fn open_log(store: &Store) -> Log {
     Log::new(store.folder(LOG))
+}
+
+/// For looking at it. The hotspot may not have been on for a while, so this also deletes what is too old.
+fn read_log(store: &Store) -> Log {
+    let log = open_log(store);
+    // Another window may be doing the same, and then a file is already gone.
+    let _ = log.remove_old(KEEP_DAYS);
+    log
 }
 
 fn all_devices(store: &Store) -> All {
@@ -54,7 +62,7 @@ pub fn log(args: &[&str], store: &Store) -> Res<()> {
         }
     }
     f.since = now().saturating_sub(since.as_millis() as u64);
-    let log = open_log(store);
+    let log = read_log(store);
     if each {
         let lines = view::lines(&devices, &log, &f);
         if json {
@@ -302,7 +310,7 @@ impl Page {
         };
         let devices = all_devices(&self.store);
         let every: Vec<_> = devices.iter().map(|(id, d)| json!({ "id": id, "name": d.label(id), "user": d.user })).collect();
-        let shown = view::summary(&devices, &open_log(&self.store), &f);
+        let shown = view::summary(&devices, &read_log(&self.store), &f);
         Ok(json!({ "all": every, "devices": shown, "diverts": rules(&self.store) }))
     }
 
@@ -376,9 +384,12 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("hotspot-probe-commands-{}", std::process::id()));
         let s = Store::at(folder.clone());
         example(&s);
+        let old = folder.join(LOG).join("02000000aa01").join("20000.jsonl");
+        std::fs::write(&old, "{}").unwrap();
         for good in [&[][..], &["--json"], &["--each", "--since", "2h"], &["--device", "pixel", "--failed", "--json"]] {
             log(good, &s).unwrap();
         }
+        assert!(!old.exists(), "what is too old is deleted by looking");
         for bad in [&["--device", "nobody"][..], &["--since", "x"], &["--since"], &["--bad"]] {
             assert!(log(bad, &s).is_err(), "{bad:?}");
         }
