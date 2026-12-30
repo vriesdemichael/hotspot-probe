@@ -262,6 +262,8 @@ impl Shared {
         server.set_nodelay(true)?;
         let counted = server.peer_addr()? != self.test_page;
 
+        // Before anything is sent, so that the page knows it when it reads the request.
+        let _for_device = own.then(|| server.local_addr().map(|a| self.watch.gate.speaks_for(a, device))).transpose()?;
         let mut to_server = server.try_clone()?;
         match &request.forward {
             Some(head) => to_server.write_all(head)?,
@@ -1052,6 +1054,32 @@ mod tests {
         let n = |c: &AtomicU64| c.load(Relaxed);
         assert_eq!((n(&counts.accepted), n(&counts.website_connected), n(&counts.website_failed)), (3, 1, 1));
         assert_eq!((n(&counts.bytes_from_devices), n(&counts.bytes_from_websites)), (5, 5));
+    }
+
+    #[test]
+    fn the_page_knows_who_asks_through_the_proxy() {
+        let page = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = page.local_addr().unwrap();
+        let watch = watch();
+        let gate = watch.gate.clone();
+        let proxy = Proxy::start(Ipv4Addr::LOCALHOST, to, watch).unwrap();
+        let seen = std::thread::spawn(move || {
+            let (mut c, peer) = page.accept().unwrap();
+            let mut start = [0u8; 13];
+            c.read_exact(&mut start).unwrap();
+            let who = gate.behind(peer);
+            c.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            drop(c);
+            (start, who, gate, peer)
+        });
+        through(&proxy, &format!("GET http://{to}/welcome HTTP/1.1\r\nHost: {to}\r\n\r\n"));
+        let (start, who, gate, peer) = seen.join().unwrap();
+        assert_eq!((&start, who), (b"GET /welcome ", Some(Ipv4Addr::LOCALHOST)));
+        let ended = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            gate.behind(peer).is_none()
+        });
+        assert!(ended, "it is forgotten when the connection ends");
     }
 
     #[test]

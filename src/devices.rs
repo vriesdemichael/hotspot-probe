@@ -2,7 +2,7 @@
 //! Nothing about a device is shown or saved until its user, or the owner of this PC, says so.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -92,6 +92,8 @@ pub struct Gate {
     /// Devices have no internet until they choose.
     pub holding: bool,
     cache: Mutex<Cache>,
+    /// Our own connections to the page that asks, made by the proxy for a device.
+    behind: Mutex<HashMap<SocketAddr, Ipv4Addr>>,
 }
 
 struct Cache {
@@ -104,7 +106,7 @@ struct Cache {
 impl Gate {
     fn with(store: Option<Store>, holding: bool) -> Arc<Self> {
         let cache = Cache { all: All::new(), version: None, checked: None, addresses: HashMap::new() };
-        Arc::new(Self { store, holding, cache: Mutex::new(cache) })
+        Arc::new(Self { store, holding, cache: Mutex::new(cache), behind: Mutex::default() })
     }
 
     pub fn everyone() -> Arc<Self> {
@@ -129,6 +131,17 @@ impl Gate {
             }
         }
         use_it(&mut c)
+    }
+
+    /// The proxy opens this connection for a device. Ends when the result is dropped.
+    pub fn speaks_for(self: &Arc<Self>, connection: SocketAddr, device: Ipv4Addr) -> SpeaksFor {
+        self.behind.lock().unwrap().insert(connection, device);
+        SpeaksFor { gate: self.clone(), connection }
+    }
+
+    /// The device that is really asking.
+    pub fn behind(&self, connection: SocketAddr) -> Option<Ipv4Addr> {
+        self.behind.lock().unwrap().get(&connection).copied()
     }
 
     pub fn key(&self, ip: Ipv4Addr) -> Option<String> {
@@ -227,6 +240,17 @@ impl Gate {
     pub fn is_at(&self, ip: Ipv4Addr, key: &str) {
         let later = Instant::now() + Duration::from_secs(3600);
         self.cache.lock().unwrap().addresses.insert(ip, (Some(key.into()), later, later));
+    }
+}
+
+pub struct SpeaksFor {
+    gate: Arc<Gate>,
+    connection: SocketAddr,
+}
+
+impl Drop for SpeaksFor {
+    fn drop(&mut self) {
+        self.gate.behind.lock().unwrap().remove(&self.connection);
     }
 }
 

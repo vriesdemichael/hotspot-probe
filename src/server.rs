@@ -152,12 +152,19 @@ impl Shared {
 
         while !self.stop.load(Relaxed) {
             let Some(Head { method, path, length, host }) = read_head(&mut input)? else { return Ok(()) };
-            if let (Some(w), SocketAddr::V4(device)) = (&self.welcome, out.peer_addr()?)
+            let peer = out.peer_addr()?;
+            let behind = self.welcome.as_ref().and_then(|w| w.gate.behind(peer));
+            let device = match (behind, peer) {
+                (Some(device), _) => device,
+                (None, SocketAddr::V4(peer)) => *peer.ip(),
+                _ => return Ok(()),
+            };
+            if let Some(w) = &self.welcome
                 && let Some(rest) = path.strip_prefix('/').and_then(|p| p.strip_prefix(WELCOME))
                 // Another site could use its own name for our address, to read along.
                 && host == self.host
             {
-                self.welcome(w, *device.ip(), &method, rest, length, &mut input, &mut out)?;
+                self.welcome(w, device, &method, rest, length, &mut input, &mut out)?;
                 continue;
             }
             let Some(route) = path.strip_prefix(&self.prefix) else {
@@ -165,8 +172,8 @@ impl Shared {
             };
             if let (Some((page, c)), "GET") = (&self.certificate, method.as_str()) {
                 // Agreeing comes first.
-                if let (Some(w), SocketAddr::V4(device), "certificate") = (&self.welcome, out.peer_addr()?, route)
-                    && !w.gate.shows(*device.ip())
+                if let (Some(w), "certificate") = (&self.welcome, route)
+                    && !w.gate.shows(device)
                 {
                     let to = format!("text/plain\r\nLocation: /{WELCOME}");
                     respond(&mut out, "302 Found", &to, b"", false)?;
@@ -431,6 +438,17 @@ mod tests {
         assert_eq!(off.load(Relaxed), 0);
         post("/welcome/only-the-page", r#"{"choice":"private"}"#);
         assert!(!gate.shows(Ipv4Addr::LOCALHOST) && off.load(Relaxed) == 1);
+        // Through the proxy, the choice is the phone's and not this PC's.
+        let phone = Ipv4Addr::new(192, 168, 137, 20);
+        gate.is_at(phone, "02000000aa02");
+        let mut c = TcpStream::connect(s.addr).unwrap();
+        let _for_phone = gate.speaks_for(c.local_addr().unwrap(), phone);
+        let body = r#"{"choice":"show"}"#;
+        let head = format!("POST /welcome/only-the-page HTTP/1.1\r\nHost: {}\r\nContent-Length: {}", s.addr, body.len());
+        c.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).unwrap();
+        let mut answer = [0u8; 12];
+        c.read_exact(&mut answer).unwrap();
+        assert!(&answer == b"HTTP/1.1 204" && gate.shows(phone) && !gate.shows(Ipv4Addr::LOCALHOST));
         assert!(post("/welcome/only-the-page", "nonsense").starts_with("HTTP/1.1 500"));
         std::fs::remove_dir_all(folder).unwrap();
     }
