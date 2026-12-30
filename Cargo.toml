@@ -1,0 +1,43 @@
+[package]
+name = "hotspot-probe"
+version = "0.1.0"
+edition = "2024"
+description = "Find out how well a Windows PC can act as a Wi-Fi hotspot, and what is holding it back"
+
+[dependencies]
+qrcode = { version = "0.15.0", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+
+[dependencies.windows]
+version = "0.101.0"
+features = [
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Networking_Connectivity",
+    "Networking_NetworkOperators",
+    "Security_Credentials",
+    "Storage_Streams",
+    "Web_Http",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

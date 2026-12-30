@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hotspot test</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font: 17px/1.5 system-ui, sans-serif; max-width: 30rem; margin: auto; padding: 1.25rem }
+  h1 { font-size: 1.4rem; margin: 0 0 .5rem }
+  fieldset { border: 1px solid #8886; border-radius: .5rem; margin: 1rem 0; padding: .5rem 1rem }
+  label { display: block; padding: .5rem 0 }
+  button { font: inherit; font-weight: 600; width: 100%; padding: .9rem; border: 0; border-radius: .5rem;
+           background: #0b5fd0; color: #fff }
+  button:disabled { opacity: .5 }
+  table { width: 100%; border-collapse: collapse; margin-top: 1rem }
+  td { padding: .5rem 0; border-top: 1px solid #8884 }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums }
+  small { opacity: .75 }
+</style>
+<h1>Hotspot test</h1>
+<p>Keep this page open and the phone near the PC. It takes about <span id="secs"></span> seconds.</p>
+<fieldset>
+  <legend>Is Bluetooth audio playing on the PC?</legend>
+  <label><input type="radio" name="bt" value="no"> No</label>
+  <label><input type="radio" name="bt" value="yes"> Yes</label>
+</fieldset>
+<button id="go" disabled>Start test</button>
+<p id="note" role="status"></p>
+<table id="out"></table>
+<p id="privacy"><small>The internet part downloads from and uploads to Cloudflare's public speed test, and can use over 1 GB on a very fast connection.</small></p>
+<script>
+const INTERNET = __INTERNET__, SPAN = 8000, WARMUP = 1000, LANES = 4;
+const $ = id => document.getElementById(id), sleep = ms => new Promise(r => setTimeout(r, ms));
+const mbit = (bytes, ms) => bytes * 8 / 1e6 / (ms / 1000);
+$('secs').textContent = INTERNET ? 40 : 20;
+if (!INTERNET) $('privacy').remove();
+document.querySelectorAll('[name=bt]').forEach(r => r.onchange = () => $('go').disabled = false);
+
+function row(name, value) {
+  const tr = $('out').insertRow();
+  tr.insertCell().textContent = name;
+  tr.insertCell().textContent = value;
+}
+
+async function latency() {
+  const times = [];
+  for (let i = 0; i < 21; i++) {
+    const t = performance.now();
+    await (await fetch('ping?' + i, { cache: 'no-store' })).text();
+    if (i) times.push(performance.now() - t);
+  }
+  return times.sort((a, b) => a - b)[times.length >> 1];
+}
+
+// Runs several transfers at once and measures after a short warm-up. `read` returns bytes so far.
+async function timed(lane, read) {
+  const stop = new AbortController();
+  let failure;
+  const lanes = Array.from({ length: LANES }, () => lane(stop.signal).catch(e => {
+    if (!stop.signal.aborted) failure = e;
+  }));
+  await sleep(WARMUP);
+  const b0 = await read(), t0 = performance.now();
+  await sleep(SPAN - WARMUP);
+  const b1 = await read(), t1 = performance.now();
+  stop.abort();
+  await Promise.all(lanes);
+  if (failure && b1 === b0) throw failure;
+  return mbit(b1 - b0, t1 - t0);
+}
+
+function download(url) {
+  let bytes = 0;
+  return timed(async signal => {
+    while (!signal.aborted) {
+      const res = await fetch(url, { signal, cache: 'no-store' });
+      if (!res.ok) throw new Error('server said ' + res.status);
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.length;
+      }
+    }
+  }, async () => bytes);
+}
+
+const chunk = new Uint8Array(1 << 20);
+for (let i = 0; i < chunk.length; i += 65536) crypto.getRandomValues(chunk.subarray(i, i + 65536));
+
+// Phone to PC: the PC counts what arrived, which is exact even on a very slow link.
+const uploadLocal = () => timed(async signal => {
+  while (!signal.aborted) await fetch('up', { method: 'POST', body: chunk, signal });
+}, async () => +(await (await fetch('uploaded', { cache: 'no-store' })).text()));
+
+// Phone to internet: only the browser's own progress counter is available.
+function uploadInternet() {
+  let bytes = 0;
+  return timed(signal => new Promise((resolve, reject) => {
+    const next = () => {
+      const x = new XMLHttpRequest();
+      let seen = 0;
+      x.upload.onprogress = e => { bytes += e.loaded - seen; seen = e.loaded; };
+      x.onload = () => signal.aborted ? resolve() : x.status < 400 ? next() : reject(new Error('server said ' + x.status));
+      x.onerror = () => reject(new Error('upload failed'));
+      x.onabort = () => resolve();
+      signal.addEventListener('abort', () => x.abort(), { once: true });
+      x.open('POST', 'https://speed.cloudflare.com/__up');
+      x.send(new Blob([chunk], { type: 'text/plain' }));
+    };
+    next();
+  }), async () => bytes);
+}
+
+$('go').onclick = async () => {
+  $('go').disabled = true;
+  $('out').innerHTML = '';
+  const say = t => $('note').textContent = t, show = v => (v < 10 ? v.toFixed(1) : v.toFixed(0)) + ' Mbit/s';
+  const result = { bluetooth: document.querySelector('[name=bt]:checked').value === 'yes' };
+  try {
+    say('Measuring response time…');
+    result.ping_ms = await latency();
+    row('Response time to the PC', result.ping_ms.toFixed(1) + ' ms');
+    say('Downloading from the PC…');
+    result.down = await download('down');
+    row('Phone ← PC', show(result.down));
+    say('Uploading to the PC…');
+    result.up = await uploadLocal();
+    row('Phone → PC', show(result.up));
+    if (INTERNET) {
+      try {
+        say('Downloading from the internet…');
+        result.internet_down = await download('https://speed.cloudflare.com/__down?bytes=25000000');
+        row('Phone ← internet', show(result.internet_down));
+        say('Uploading to the internet…');
+        result.internet_up = await uploadInternet();
+        row('Phone → internet', show(result.internet_up));
+      } catch (e) { row('Internet test failed', e.message); }
+    }
+    const sent = await fetch('result', { method: 'POST', body: JSON.stringify(result) });
+    if (!sent.ok) throw new Error('the PC rejected the result');
+    say('Done. The PC now shows what this means. You can change the Bluetooth answer and test again.');
+  } catch (e) {
+    say('The test stopped: ' + e.message + '. Check that the phone is still on the hotspot and try again.');
+  }
+  $('go').textContent = 'Test again';
+  $('go').disabled = false;
+};
+</script>
+</html>

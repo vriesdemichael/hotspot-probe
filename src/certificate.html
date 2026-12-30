@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Show web addresses</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font: 17px/1.5 system-ui, sans-serif; max-width: 30rem; margin: auto; padding: 1.25rem }
+  h1 { font-size: 1.4rem; margin: 0 0 .5rem }
+  h2 { font-size: 1.1rem; margin: 1.5rem 0 .25rem }
+  ol { padding-left: 1.4rem; margin: .5rem 0 }
+  li { padding: .15rem 0 }
+  a.button, button { display: block; box-sizing: border-box; font: inherit; font-weight: 600; width: 100%; padding: .9rem;
+           border: 0; border-radius: .5rem; background: #0b5fd0; color: #fff; text-align: center; text-decoration: none;
+           margin: .75rem 0 }
+  button.quiet { background: #8883; color: inherit }
+  code { font-size: .8rem; overflow-wrap: anywhere }
+  details { margin: .75rem 0 }
+  small { opacity: .75 }
+</style>
+<h1>Show this device's web addresses on the PC</h1>
+<p>The PC will then be able to <strong>read this device's secure web traffic</strong> while it uses this hotspot. It
+shows only the addresses and saves nothing. Only do this on your own device and your own PC.</p>
+
+<h2>1. Install the certificate</h2>
+<a class="button" id="file" href="save/hotspot-probe.crt">Download certificate</a>
+<details id="android"><summary>Android</summary><ol>
+  <li>Do not open the downloaded file: Android only accepts it through Settings.</li>
+  <li>Open Settings and search for “CA certificate”.</li>
+  <li>Choose “Install anyway” and pick <b>hotspot-probe.crt</b> from Downloads.</li>
+</ol><small>Chrome accepts it. Most other apps do not. They keep working, but may need a second try.</small></details>
+<details id="ios"><summary>iPhone or iPad (use Safari)</summary><ol>
+  <li>Allow the download, then open Settings &gt; General &gt; VPN &amp; Device Management and install the profile.</li>
+  <li>Go to Settings &gt; General &gt; About &gt; Certificate Trust Settings and switch it on.</li>
+</ol></details>
+<p><small>Compare the SHA-256 fingerprint with the one on the PC:</small><br><code>__FINGERPRINT__</code></p>
+
+<h2>2. Turn it on</h2>
+<button id="on">Check and start</button>
+<p id="note" role="status"></p>
+<button id="off" class="quiet">Stop</button>
+
+<h2>When you are done</h2>
+<p>Remove the certificate from this device, in the same settings. On the PC, <code>hotspot-probe forget</code> deletes its key.</p>
+<script>
+const check = '__CHECK__', note = t => document.getElementById('note').textContent = t;
+const apple = /iPhone|iPad|Macintosh/.test(navigator.userAgent);
+document.getElementById(apple ? 'ios' : 'android').open = true;
+if (apple) document.getElementById('file').href = 'hotspot-probe.crt';
+async function go(address, done, failed) {
+  note('Checking…');
+  try {
+    const answer = await fetch(address, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+    note(answer.ok ? done : 'The PC did not recognise this page. Open it again from the QR code.');
+  } catch {
+    note(failed);
+  }
+}
+document.getElementById('on').onclick = () => go(check + 'on',
+  'It works. Web addresses now show up on the PC. Pages that were already open may need a reload.',
+  'This browser does not trust the certificate yet. Finish step 1, then try again. You may need to restart the browser.');
+document.getElementById('off').onclick = () => go('certificate/off',
+  'Stopped. Nothing from this device is decrypted anymore.', 'The PC cannot be reached. If its hotspot is off, it has stopped too.');
+</script>
+</html>
