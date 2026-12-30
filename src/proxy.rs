@@ -6,7 +6,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -21,10 +21,15 @@ use windows::Win32::Networking::WinSock::{
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::IO::CancelIoEx;
 
+use crate::devices::Gate;
+use crate::divert::{Diverts, is_stand_in};
+use crate::elsewhere::{self, Diverted};
 use crate::http::{Reporter, address, is_method};
-use crate::intercept::{Intercept, Plan};
+use crate::intercept::{Authority, Intercept, Plan, Stand};
+use crate::meter::{Meter, Meters};
 use crate::names::{Event, Seen};
 use crate::redirect::{Counts, Nat};
+use crate::store::Store;
 
 const PORT: u16 = 8888;
 const MAX_CONNECTIONS: usize = 1024;
@@ -43,6 +48,43 @@ pub struct Watch {
     pub events: Sender<Event>,
     /// Set when full web addresses are wanted.
     pub intercept: Option<Arc<Intercept>>,
+    /// Who agreed to be shown.
+    pub gate: Arc<Gate>,
+    pub diverts: Arc<Diverts>,
+    pub meters: Arc<Meters>,
+    /// Made when it is first needed.
+    stand: Arc<OnceLock<Stand>>,
+}
+
+impl Watch {
+    /// Shows everyone and diverts nothing.
+    pub fn new(events: Sender<Event>, intercept: Option<Arc<Intercept>>) -> Self {
+        let gate = Gate::everyone();
+        Self { events, intercept, gate, diverts: Arc::default(), meters: Arc::default(), stand: Arc::default() }
+    }
+
+    pub fn decrypts(&self, device: Ipv4Addr) -> bool {
+        self.intercept.as_ref().is_some_and(|i| i.wants(device)) && self.gate.shows(device)
+    }
+
+    /// The address of ours to give a device that looks up a name.
+    pub fn address(&self, device: Ipv4Addr, name: &str) -> Option<Ipv4Addr> {
+        self.diverts.address(name).filter(|_| self.gate.shows(device))
+    }
+
+    pub fn stand(&self) -> io::Result<&Stand> {
+        if self.stand.get().is_none() {
+            let made = Store::new().and_then(|s| Stand::new(Authority::load_or_create(&s)?, Ipv4Addr::LOCALHOST));
+            let _ = self.stand.set(made.map_err(|e| io::Error::other(e.to_string()))?);
+        }
+        Ok(self.stand.get().expect("it was just made"))
+    }
+
+    #[cfg(test)]
+    pub fn with_stand(self, stand: Stand) -> Self {
+        let _ = self.stand.set(stand);
+        self
+    }
 }
 
 pub struct Proxy {
@@ -173,8 +215,23 @@ impl Shared {
             let name = request.host.chars().map(|c| if c.is_ascii_graphic() { c } else { '·' }).collect();
             let _ = self.watch.events.send(Event::Connection(Seen { device, name, port: request.port, how: how.into() }));
         };
+        let rules = match self.watch.gate.shows(device) {
+            true => self.watch.diverts.matching(&request.host, request.port),
+            false => Vec::new(),
+        };
+        let meter = self.watch.meters.named(device, &request.host);
+        if !own && !rules.is_empty() {
+            let mut first = request.forward.clone().unwrap_or_default();
+            first.extend_from_slice(input.buffer());
+            if tunnel {
+                reply.write_all(ESTABLISHED)?;
+            }
+            let d = Diverted { device, host: &request.host, port: request.port, rules, first, meter: &meter };
+            let real = || self.connect(&request.host, request.port);
+            return elsewhere::answer(input.into_inner(), d, &self.watch, real);
+        }
         // A device waits for our answer before it sends more, so nothing is left in `input`.
-        if tunnel && request.port == 443 && input.buffer().is_empty() && self.decrypts(device) {
+        if tunnel && request.port == 443 && input.buffer().is_empty() && self.watch.decrypts(device) {
             // Find out first whether the site can be reached, so the device gets a proper answer.
             let server = match self.connect(&request.host, request.port) {
                 Ok(s) => s,
@@ -186,7 +243,7 @@ impl Shared {
             seen("tunnel");
             reply.write_all(ESTABLISHED)?;
             let again = || self.connect(&request.host, request.port);
-            return self.decrypt(input.into_inner(), device, &request.host, Some(server), again, None);
+            return self.decrypt(input.into_inner(), device, &request.host, Some(server), again, None, meter);
         }
         let server = match self.connect(&request.host, request.port) {
             Ok(s) => s,
@@ -197,7 +254,7 @@ impl Shared {
         };
         if !own {
             seen(if tunnel { "tunnel" } else { "not secure" });
-            if let (true, Some(line)) = (self.decrypts(device), &request.line) {
+            if let (true, Some(line)) = (self.watch.decrypts(device), &request.line) {
                 let url = address("http", &request.host, &line.1);
                 let _ = self.watch.events.send(Event::Page { device, method: line.0.clone(), url });
             }
@@ -212,15 +269,31 @@ impl Shared {
         }
         // The client may already have sent more than the request head.
         to_server.write_all(input.buffer())?;
-        self.join(input.into_inner(), server, counted, None, None)
+        self.join(input.into_inner(), server, counted, None, None, meter)
     }
 
-    fn decrypts(&self, device: Ipv4Addr) -> bool {
-        self.watch.intercept.as_ref().is_some_and(|i| i.wants(device))
+    /// Sends a device that did not choose yet to the page that asks. Phones look for such a page
+    /// themselves when they join a network, and open it.
+    fn ask(&self, client: TcpStream, port: u16) -> io::Result<()> {
+        if port == 80 {
+            client.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut out = client.try_clone()?;
+            read_head(&mut BufReader::new(client.try_clone()?))?;
+            let page = format!("http://{}/{}", self.test_page, crate::server::WELCOME);
+            let answer = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {page}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            out.write_all(answer.as_bytes())?;
+            let _ = out.shutdown(Shutdown::Write);
+        } else {
+            end_now(&client);
+        }
+        Ok(())
     }
 
     /// Carries a secure connection, decrypted on this PC if that works out and untouched if not.
     /// `server` is used for the first attempt, `again` when another connection is needed.
+    #[allow(clippy::too_many_arguments)]
     fn decrypt(
         self: &Arc<Self>,
         client: TcpStream,
@@ -229,6 +302,7 @@ impl Shared {
         server: Option<TcpStream>,
         again: impl Fn() -> io::Result<TcpStream>,
         counts: Option<Arc<Counts>>,
+        meter: Arc<Meter>,
     ) -> io::Result<()> {
         let Some(intercept) = &self.watch.intercept else { return Ok(()) };
         let mut server = server;
@@ -236,7 +310,8 @@ impl Shared {
             Some(s) => Ok(s),
             None => again(),
         })?;
-        let count = |also: Option<&AtomicU64>, n: usize| {
+        let count = |also: Option<&AtomicU64>, meter: &AtomicU64, n: usize| {
+            meter.fetch_add(n as u64, Relaxed);
             self.internet_bytes.fetch_add(n as u64, Relaxed);
             if let Some(also) = also {
                 also.fetch_add(n as u64, Relaxed);
@@ -247,8 +322,8 @@ impl Shared {
             Plan::Refused => Ok(()),
             Plan::Decrypt(ready) => intercept.carry(
                 *ready,
-                |n| count(c.map(|c| &c.bytes_from_devices), n),
-                |n| count(c.map(|c| &c.bytes_from_websites), n),
+                |n| count(c.map(|c| &c.bytes_from_devices), &meter.sent, n),
+                |n| count(c.map(|c| &c.bytes_from_websites), &meter.received, n),
             ),
             Plan::Pass(first) => {
                 // Still there if the attempt never got as far as the website.
@@ -258,8 +333,8 @@ impl Shared {
                 };
                 server.set_nodelay(true)?;
                 server.write_all(&first)?;
-                count(c.map(|c| &c.bytes_from_devices), first.len());
-                self.join(client, server, true, counts, None)
+                count(c.map(|c| &c.bytes_from_devices), &meter.sent, first.len());
+                self.join(client, server, true, counts, None, meter)
             }
         }
     }
@@ -278,18 +353,42 @@ impl Shared {
         };
         client.set_nonblocking(false)?;
         client.set_nodelay(true)?;
-        let device = v4(device);
+        let SocketAddr::V4(from) = device else { return Ok(()) };
+        let device = *from.ip();
+        if self.watch.gate.holds(device) {
+            return self.ask(client, website.port());
+        }
+        if is_stand_in(*website.ip()) {
+            let Some(name) = self.watch.diverts.name(*website.ip()) else { return Ok(()) };
+            let rules = self.watch.diverts.matching(&name, website.port());
+            let meter = self.watch.meters.named(device, &name);
+            let real = || self.connect(&name, website.port());
+            if rules.is_empty() {
+                // The lookup covers all ports, and perhaps the rule is gone by now.
+                let how = match real() {
+                    Ok(server) => {
+                        self.report(device, &name, website.port(), "passed on: no rule for this port");
+                        return self.join(client, server, true, None, None, meter);
+                    }
+                    Err(e) => failure(&e),
+                };
+                self.report(device, &name, website.port(), how);
+                return Ok(());
+            }
+            let d = Diverted { device, host: &name, port: website.port(), rules, first: Vec::new(), meter: &meter };
+            return elsewhere::answer(client, d, &self.watch, real);
+        }
         let host = website.ip().to_string();
+        let meter = self.watch.meters.following((IPPROTO_TCP.0 as u8, from, website));
         let server = self.connect(&host, website.port()).inspect_err(|e| {
             counts.website_failed(e);
-            let seen = Seen { device, name: host.clone(), port: website.port(), how: failure(e).into() };
-            let _ = self.watch.events.send(Event::Connection(seen));
+            self.report(device, &host, website.port(), failure(e));
         })?;
         counts.website_connected.fetch_add(1, Relaxed);
         server.set_nodelay(true)?;
-        if website.port() == 443 && self.decrypts(device) {
+        if website.port() == 443 && self.watch.decrypts(device) {
             let again = || self.connect(&host, website.port());
-            return self.decrypt(client, device, &host, Some(server), again, Some(counts.clone()));
+            return self.decrypt(client, device, &host, Some(server), again, Some(counts.clone()), meter);
         }
         let reporter = self.watch.intercept.as_ref().filter(|i| website.port() == 80 && i.wants(device)).map(|i| Reporter {
             device,
@@ -298,10 +397,15 @@ impl Shared {
             events: self.watch.events.clone(),
             requests: Default::default(),
         });
-        self.join(client, server, true, Some(counts.clone()), reporter)
+        self.join(client, server, true, Some(counts.clone()), reporter, meter)
+    }
+
+    fn report(&self, device: Ipv4Addr, name: &str, port: u16, how: &str) {
+        let _ = self.watch.events.send(Event::Connection(Seen { device, name: name.into(), port, how: how.into() }));
     }
 
     /// Passes data both ways until both sides are done.
+    #[allow(clippy::too_many_arguments)]
     fn join(
         self: &Arc<Self>,
         client: TcpStream,
@@ -309,6 +413,7 @@ impl Shared {
         counted: bool,
         counts: Option<Arc<Counts>>,
         reporter: Option<Reporter>,
+        meter: Arc<Meter>,
     ) -> io::Result<()> {
         let reply = client.try_clone()?;
         let to_server = server.try_clone()?;
@@ -316,13 +421,14 @@ impl Shared {
             endure(s)?;
         }
         let up = self.clone();
-        let up_counts = counts.clone();
+        let (up_counts, up_meter) = (counts.clone(), meter.clone());
         let pair = Arc::new(Pair::new(HALF_OPEN));
         let up_pair = pair.clone();
         let upload = std::thread::spawn(move || {
-            up.relay(client, to_server, &up_pair, counted, up_counts.as_ref().map(|c| &c.bytes_from_devices), reporter);
+            let also = up_counts.as_ref().map(|c| &c.bytes_from_devices);
+            up.relay(client, to_server, &up_pair, counted, also, &up_meter.sent, reporter);
         });
-        self.relay(server, reply, &pair, counted, counts.as_ref().map(|c| &c.bytes_from_websites), None);
+        self.relay(server, reply, &pair, counted, counts.as_ref().map(|c| &c.bytes_from_websites), &meter.received, None);
         let _ = upload.join();
         Ok(())
     }
@@ -352,6 +458,7 @@ impl Shared {
         networks.iter().any(|&(own, prefix)| same_network(ip, own, prefix))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn relay(
         &self,
         mut from: TcpStream,
@@ -359,6 +466,7 @@ impl Shared {
         pair: &Pair,
         counted: bool,
         also: Option<&AtomicU64>,
+        meter: &AtomicU64,
         mut reporter: Option<Reporter>,
     ) {
         let end = {
@@ -370,11 +478,12 @@ impl Shared {
             match from.read(&mut buf) {
                 Ok(n) if n > 0 && to.write_all(&buf[..n]).is_ok() => {
                     pair.progress();
+                    meter.fetch_add(n as u64, Relaxed);
                     if let Some(also) = also {
                         also.fetch_add(n as u64, Relaxed);
                     }
                     // The device may have stopped taking part since this connection began.
-                    if let Some(r) = reporter.as_mut().filter(|r| self.decrypts(r.device)) {
+                    if let Some(r) = reporter.as_mut().filter(|r| self.watch.decrypts(r.device)) {
                         r.feed(&buf[..n]);
                     }
                     if counted {
@@ -438,7 +547,7 @@ impl Default for Pair {
 
 /// On a busy PC, Windows can call a new connection "not connected" for a moment. A copy of the
 /// socket made in that moment stays that way: it carries data, but can never be closed.
-fn settled(s: TcpStream) -> io::Result<TcpStream> {
+pub fn settled(s: TcpStream) -> io::Result<TcpStream> {
     for _ in 0..200 {
         if s.peer_addr().is_ok() {
             return Ok(s);
@@ -688,7 +797,7 @@ mod tests {
     }
 
     fn watch() -> Watch {
-        Watch { events: std::sync::mpsc::channel().0, intercept: None }
+        Watch::new(std::sync::mpsc::channel().0, None)
     }
 
     /// Answers one connection with everything it received.
@@ -751,7 +860,7 @@ mod tests {
             .unwrap();
         let (events, happened) = std::sync::mpsc::channel();
         let intercept = Intercept::start(authority, Ipv4Addr::LOCALHOST, "secret", false, events.clone()).unwrap();
-        let watch = Watch { events, intercept: Some(intercept.clone()) };
+        let watch = Watch::new(events, Some(intercept.clone()));
         let proxy = Proxy::start(Ipv4Addr::LOCALHOST, "127.0.0.1:9".parse().unwrap(), watch).unwrap();
         let curl = |url: &str, more: &[&str]| {
             let started = std::time::Instant::now();
@@ -793,7 +902,7 @@ mod tests {
         intercept.add(Ipv4Addr::LOCALHOST);
         let hash = crate::redirect::sha256(&intercept.key_info()).unwrap();
         let bytes: Vec<u8> = (0..64).step_by(2).map(|i| u8::from_str_radix(&hash[i..i + 2], 16).unwrap()).collect();
-        let watch = Watch { events, intercept: Some(intercept) };
+        let watch = Watch::new(events, Some(intercept));
         let proxy = Proxy::start(Ipv4Addr::LOCALHOST, "127.0.0.1:9".parse().unwrap(), watch).unwrap();
         let sites = std::env::var("SITES").unwrap_or("https://tweakers.net/pricewatch/ https://www.wikipedia.org/ https://www.cloudflare.com/".into());
         for (n, site) in sites.split_whitespace().enumerate() {
@@ -842,7 +951,7 @@ mod tests {
         let intercept = Intercept::start(authority, Ipv4Addr::LOCALHOST, "secret", false, events.clone()).unwrap();
         intercept.add(Ipv4Addr::LOCALHOST);
         let certificate = base64(intercept.certificate());
-        let watch = Watch { events, intercept: Some(intercept) };
+        let watch = Watch::new(events, Some(intercept));
         let proxy = Proxy::start(Ipv4Addr::LOCALHOST, "127.0.0.1:9".parse().unwrap(), watch).unwrap();
         let control = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let settings = format!(
@@ -943,6 +1052,45 @@ mod tests {
         let n = |c: &AtomicU64| c.load(Relaxed);
         assert_eq!((n(&counts.accepted), n(&counts.website_connected), n(&counts.website_failed)), (3, 1, 1));
         assert_eq!((n(&counts.bytes_from_devices), n(&counts.bytes_from_websites)), (5, 5));
+    }
+
+    #[test]
+    fn devices_choose_first_and_sites_can_be_elsewhere() {
+        use crate::devices::Choice;
+        use crate::divert::Rule;
+        let folder = std::env::temp_dir().join(format!("hotspot-probe-held-{}", std::process::id()));
+        let page = echo();
+        let mut watch = watch();
+        watch.gate = Gate::new(Store::at(folder.clone()), true);
+        watch.gate.is_at(Ipv4Addr::LOCALHOST, "02000000aa01");
+        watch.diverts = Diverts::of(vec![Rule::parse("api.vendor.example:80", "reply:200:still here").unwrap()]);
+        let (gate, meters) = (watch.gate.clone(), watch.meters.clone());
+        assert!(watch.address(Ipv4Addr::LOCALHOST, "api.vendor.example").is_none(), "nothing changes before it chose");
+        let proxy = Proxy::start_redirected(Ipv4Addr::LOCALHOST, page, watch.clone(), Arc::default(), Arc::default()).unwrap();
+        let talk = |website: &str, port: u16| {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (ours, device) = l.accept().unwrap();
+            let (shared, website) = (proxy.shared.clone(), SocketAddrV4::new(website.parse().unwrap(), port));
+            std::thread::spawn(move || shared.serve_redirected(ours, device, Some(website), &Arc::default()));
+            let _ = c.write_all(b"GET /generate_204 HTTP/1.1\r\nHost: x\r\n\r\n");
+            let mut out = String::new();
+            let _ = c.read_to_string(&mut out);
+            out
+        };
+        // Even the test page itself is out of reach through here, so nothing gets out.
+        let answer = talk("192.0.2.1", 80);
+        assert!(answer.starts_with("HTTP/1.1 302") && answer.contains(&format!("Location: http://{page}/welcome\r\n")), "{answer}");
+        assert_eq!(talk("192.0.2.1", 443), "");
+
+        gate.choose(Ipv4Addr::LOCALHOST, Choice::Show, "").unwrap();
+        let ip = watch.address(Ipv4Addr::LOCALHOST, "api.vendor.example").unwrap().to_string();
+        assert!(talk(&ip, 80).ends_with("still here"));
+        assert_eq!(meters.collect(|_| None)[0].site, "api.vendor.example");
+        // Someone who does not want to be shown is not meddled with either.
+        gate.choose(Ipv4Addr::LOCALHOST, Choice::Private, "").unwrap();
+        assert!(watch.address(Ipv4Addr::LOCALHOST, "api.vendor.example").is_none());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

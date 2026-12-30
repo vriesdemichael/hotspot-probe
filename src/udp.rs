@@ -1,7 +1,7 @@
 //! Carries UDP for hotspot devices: QUIC, calls, games. Every port on a device gets its own
 //! socket on this PC, which then talks to any number of servers, like a home router does.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::windows::io::AsRawSocket;
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt};
 
+use crate::meter::{Meter, Meters};
 use crate::redirect::Counts;
 
 const IP_HEADER: usize = 20;
@@ -36,7 +37,7 @@ struct Flow {
 
 struct FlowState {
     /// Only servers the device has contacted may answer.
-    servers: Mutex<HashSet<Ipv4Addr>>,
+    servers: Mutex<HashMap<SocketAddrV4, Arc<Meter>>>,
     last_used: Mutex<Instant>,
     /// Only used to look up names so far.
     lookup: AtomicBool,
@@ -50,12 +51,13 @@ pub struct UdpRelay {
     leaving: Vec<Flow>,
     inject: Inject,
     counts: Arc<Counts>,
+    meters: Arc<Meters>,
     stop: Arc<AtomicBool>,
 }
 
 impl UdpRelay {
-    pub fn new(inject: Inject, counts: Arc<Counts>) -> Self {
-        Self { flows: HashMap::new(), leaving: Vec::new(), inject, counts, stop: Arc::default() }
+    pub fn new(inject: Inject, counts: Arc<Counts>, meters: Arc<Meters>) -> Self {
+        Self { flows: HashMap::new(), leaving: Vec::new(), inject, counts, meters, stop: Arc::default() }
     }
 
     /// Takes a packet from a device and sends its contents on from this PC.
@@ -87,7 +89,12 @@ impl UdpRelay {
             }
         }
         let flow = &self.flows[&device];
-        flow.shared.servers.lock().unwrap().insert(*server.ip());
+        let meter = {
+            let mut servers = flow.shared.servers.lock().unwrap();
+            let new = || if server.port() == 53 { Arc::default() } else { self.meters.following((PROTOCOL, device, server)) };
+            servers.entry(server).or_insert_with(new).clone()
+        };
+        meter.sent.fetch_add(data.len() as u64, Relaxed);
         *flow.shared.last_used.lock().unwrap() = Instant::now();
         if server.port() != 53 {
             flow.shared.lookup.store(false, Relaxed);
@@ -153,9 +160,14 @@ fn answers(from: &UdpSocket, device: SocketAddrV4, state: &FlowState, inject: &I
             Err(e) if e.kind() == ErrorKind::ConnectionReset => continue,
             Err(_) => return,
         };
-        if !state.servers.lock().unwrap().contains(server.ip()) {
-            continue;
-        }
+        // Some servers answer from another port.
+        let meter = {
+            let servers = state.servers.lock().unwrap();
+            let same = || servers.iter().find(|(s, _)| s.ip() == server.ip()).map(|(_, m)| m);
+            servers.get(&server).or_else(same).cloned()
+        };
+        let Some(meter) = meter else { continue };
+        meter.received.fetch_add(n as u64, Relaxed);
         *state.last_used.lock().unwrap() = Instant::now();
         id = id.wrapping_add(1);
         write_headers(&mut packet[..DATA + n], server, device, id);
@@ -166,7 +178,7 @@ fn answers(from: &UdpSocket, device: SocketAddrV4, state: &FlowState, inject: &I
 }
 
 /// Device, server and contents of an IPv4 UDP packet.
-fn parse(p: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, &[u8])> {
+pub fn parse(p: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, &[u8])> {
     let header = (*p.first()? & 0x0f) as usize * 4;
     if p[0] >> 4 != 4 || header < IP_HEADER || p.len() < header + UDP_HEADER || p[9] != PROTOCOL {
         return None;
@@ -182,7 +194,7 @@ pub fn destination_port(packet: &[u8]) -> Option<u16> {
 }
 
 /// Leaves the checksums at zero.
-fn write_headers(p: &mut [u8], from: SocketAddrV4, to: SocketAddrV4, id: u16) {
+pub fn write_headers(p: &mut [u8], from: SocketAddrV4, to: SocketAddrV4, id: u16) {
     let total = p.len() as u16;
     p[..IP_HEADER + UDP_HEADER].fill(0);
     p[0] = 0x45;
@@ -228,7 +240,7 @@ mod tests {
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
         let counts = Arc::new(Counts::default());
-        let mut relay = UdpRelay::new(Arc::new(move |p: &mut [u8]| tx.lock().unwrap().send(p.to_vec()).unwrap()), counts.clone());
+        let mut relay = UdpRelay::new(Arc::new(move |p: &mut [u8]| tx.lock().unwrap().send(p.to_vec()).unwrap()), counts.clone(), Arc::default());
         let phone: SocketAddrV4 = "192.168.137.20:40000".parse().unwrap();
         let ((_a, one), (_b, two)) = (server(b"from one"), server(b"from two"));
 
@@ -252,7 +264,7 @@ mod tests {
     #[test]
     fn a_busy_device_keeps_working() {
         let counts = Arc::new(Counts::default());
-        let mut relay = UdpRelay::new(Arc::new(|_: &mut [u8]| {}), counts.clone());
+        let mut relay = UdpRelay::new(Arc::new(|_: &mut [u8]| {}), counts.clone(), Arc::default());
         // Does not answer, so the order in which they were used is clear.
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let SocketAddr::V4(at) = silent.local_addr().unwrap() else { unreachable!() };
@@ -269,7 +281,7 @@ mod tests {
     #[ignore = "speed measurement, run with --release"]
     fn speed() {
         let counts = Arc::new(Counts::default());
-        let mut relay = UdpRelay::new(Arc::new(|_: &mut [u8]| {}), counts.clone());
+        let mut relay = UdpRelay::new(Arc::new(|_: &mut [u8]| {}), counts.clone(), Arc::default());
         let phone: SocketAddrV4 = "192.168.137.20:40000".parse().unwrap();
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         let SocketAddr::V4(at) = s.local_addr().unwrap() else { unreachable!() };

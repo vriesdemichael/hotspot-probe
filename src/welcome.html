@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>About this hotspot</title>
+<style>
+  :root { color-scheme: light dark }
+  body { font: 17px/1.5 system-ui, sans-serif; max-width: 30rem; margin: auto; padding: 1.25rem }
+  h1 { font-size: 1.4rem; margin: 0 0 .5rem }
+  h2 { font-size: 1.05rem; margin: 1.25rem 0 .25rem }
+  ul { padding-left: 1.2rem; margin: .25rem 0 }
+  label { display: block; margin: 1.25rem 0 .25rem; font-weight: 600 }
+  input { font: inherit; width: 100%; box-sizing: border-box; padding: .7rem; border: 1px solid #8888; border-radius: .5rem;
+          background: transparent; color: inherit }
+  button { font: inherit; font-weight: 600; width: 100%; padding: .9rem; border: 0; border-radius: .5rem; margin: .75rem 0 0;
+           background: #0b5fd0; color: #fff }
+  button.quiet { background: #8883; color: inherit }
+  #now { border-left: 4px solid #0b5fd0; padding: .25rem .75rem; margin: 1rem 0 }
+  #now:empty { display: none }
+  small { opacity: .75 }
+</style>
+<h1>This hotspot is for finding problems</h1>
+<p>Its owner uses it to see why apps and devices do or do not work. That only happens for your device
+<strong>if you agree</strong>.</p>
+<div id="now" role="status"></div>
+
+<h2>If you agree, the owner can see</h2>
+<ul>
+  <li>which sites and services this device connects to, such as <b>example.com</b></li>
+  <li>when, whether it worked and how much data it took</li>
+  <li>the name of this device</li>
+</ul>
+<h2>The owner cannot see</h2>
+<ul>
+  <li>what is in secure traffic: messages, passwords, or which page you open</li>
+  <li>anything once you leave this Wi-Fi network</li>
+</ul>
+<p><small>Whatever you choose, the owner can see that a device with this name is here.
+Sites without a secure connection are the exception: anyone in between can read those, on every network. The
+owner can also pick sites to be answered by another server, for testing. Requests to those can be read as well.</small></p>
+<p id="saved"></p>
+
+<label for="user">Your name (optional)</label>
+<input id="user" maxlength="40" autocomplete="off">
+<button id="show">I agree</button>
+<button id="private" class="quiet">Use the internet without being shown</button>
+<p id="more" hidden><small>To also show full web addresses, <a href="certificate">install a certificate</a>. You never have to.</small></p>
+<script>
+const state = __STATE__, $ = id => document.getElementById(id);
+$('saved').textContent = state.days
+  ? `It is saved on the owner's PC only, for ${state.days} days. Come back to this page to change your mind: that also deletes it.`
+  : 'It is only shown on the screen of the owner\'s PC, and not saved.';
+$('user').value = state.user;
+function now(choice, just) {
+  $('now').textContent = choice === 'show'
+    ? 'You agreed: this device is shown.' + (just ? ' You can use the internet now, and close this page.' : '')
+    : choice === 'private'
+      ? 'This device is not shown.' + (just ? ' You can use the internet now, and close this page.' : '')
+      : state.holds ? 'Choose below to use the internet.' : '';
+  $('more').hidden = !state.certificate || choice !== 'show';
+  if (state.certificate) $('more').querySelector('a').href = state.certificate;
+}
+now(state.choice, false);
+async function choose(choice) {
+  try {
+    const answer = await fetch(state.post, { method: 'POST', body: JSON.stringify({ choice, user: $('user').value }) });
+    if (!answer.ok) throw 0;
+    now(choice, true);
+  } catch {
+    $('now').textContent = 'That did not work. Reload this page and try again.';
+  }
+  scrollTo(0, 0);
+}
+$('show').onclick = () => choose('show');
+$('private').onclick = () => choose('private');
+</script>
+</html>

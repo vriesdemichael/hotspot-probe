@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hotspot-probe</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --soft: #8882; --accent: #0b5fd0; --bad: #c0352b }
+  @media (prefers-color-scheme: dark) { :root { --accent: #6ea8ff; --bad: #ff8a7a } }
+  * { box-sizing: border-box }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 62rem; margin: auto; padding: 1.25rem }
+  h1 { font-size: 1.3rem; margin: 0 }
+  h2 { font-size: 1.1rem; margin: 0 }
+  p { margin: .25rem 0 }
+  .soft { opacity: .7 }
+  .bad { color: var(--bad) }
+  form, .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center }
+  #filter { margin: 1rem 0; padding: .75rem 0; border-block: 1px solid var(--line) }
+  input, select, button { font: inherit; padding: .35rem .6rem; border: 1px solid var(--line); border-radius: .4rem;
+                          background: transparent; color: inherit }
+  select option { color: CanvasText; background: Canvas }
+  button { cursor: pointer; background: var(--soft) }
+  button.main { background: #0b5fd0; border-color: #0b5fd0; color: #fff }
+  section { margin: 0 0 1.75rem }
+  section > header { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: baseline; margin-bottom: .4rem }
+  section > header .end { margin-left: auto }
+  details { border-top: 1px solid var(--line) }
+  summary { cursor: pointer; padding: .4rem 0; display: flex; gap: .5rem }
+  summary::before { content: '▸'; width: .75rem }
+  details[open] > summary::before { content: '▾' }
+  .cols { display: inline-grid; grid-template-columns: minmax(0, 1fr) 8rem 6rem 6rem; gap: .5rem; width: 100% }
+  .cols > * { overflow-wrap: anywhere }
+  .num { text-align: right; font-variant-numeric: tabular-nums }
+  .site { padding: .3rem 0 .3rem 1.25rem }
+  .page { padding-left: 1rem; overflow-wrap: anywhere }
+  dialog { border: 1px solid var(--line); border-radius: .6rem; padding: 1.25rem; width: min(24rem, 92vw) }
+  dialog label { display: block; margin: .6rem 0 }
+  dialog input { width: 100% }
+  #rules .row { padding: .35rem 0; border-top: 1px solid var(--line) }
+  #rules code { overflow-wrap: anywhere }
+  @media (max-width: 40rem) { .cols { grid-template-columns: minmax(0, 1fr) 5rem } .cols .extra { display: none } }
+</style>
+<h1>What devices on the hotspot connect to</h1>
+<p class="soft">Only devices that agreed, or that you allowed, are shown. Everything stays on this PC.</p>
+<form id="filter">
+  <select id="device" aria-label="Device"></select>
+  <select id="user" aria-label="Person"></select>
+  <input id="site" type="search" placeholder="Part of a site's name" aria-label="Site">
+  <select id="hours" aria-label="Period">
+    <option value="1">Last hour</option><option value="24" selected>Last day</option><option value="168">Last week</option>
+  </select>
+  <label><input id="failed" type="checkbox"> Only what failed</label>
+</form>
+<p id="problem" class="bad" role="status"></p>
+<main id="devices"></main>
+
+<section id="rules">
+  <header><h2>Answered elsewhere</h2></header>
+  <p class="soft">Sends a site, or part of it, to another server. For example when a device depends on a service that no longer
+    exists. Works with <code>--redirect</code> and <code>--proxy</code>, for devices that are shown.</p>
+  <div id="list"></div>
+  <form id="add">
+    <input id="from" placeholder="api.vendor.com/v1" aria-label="Site" required size="24"> →
+    <input id="to" placeholder="http://192.168.1.5:8080 or reply:200:{}" aria-label="Where it goes" required size="36">
+    <button class="main">Add</button>
+  </form>
+</section>
+
+<dialog id="edit"><form method="dialog" id="editform" style="display:block">
+  <h2>Name this device</h2>
+  <label>Name <input id="newname" maxlength="40"></label>
+  <label>Person <input id="newuser" maxlength="40"></label>
+  <div class="row"><button class="main" value="save">Save</button><button value="cancel" formnovalidate>Cancel</button></div>
+</form></dialog>
+<script>
+const $ = id => document.getElementById(id), open = new Set();
+// Names come from devices, so they only ever become text.
+function el(tag, attributes = {}, ...children) {
+  const e = Object.assign(document.createElement(tag), attributes);
+  e.append(...children.filter(c => c !== null && c !== undefined));
+  return e;
+}
+const size = n => n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB'
+  : n >= 1e3 ? Math.round(n / 1e3) + ' kB' : n ? n + ' B' : '';
+const when = t => t ? new Date(t).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '';
+const times = n => n + (n === 1 ? ' connection' : ' connections');
+
+async function send(route, body) {
+  const answer = await fetch(route, { method: 'POST', body: JSON.stringify(body) });
+  const data = await answer.json();
+  if (!answer.ok) throw new Error(data.error);
+  return data;
+}
+async function change(route, body) {
+  try { await send(route, body); $('problem').textContent = ''; } catch (e) { $('problem').textContent = e.message; }
+  await load();
+}
+
+function choices(select, first, values) {
+  const now = select.value, wanted = JSON.stringify(values);
+  if (select.dataset.values === wanted) return;
+  select.dataset.values = wanted;
+  select.replaceChildren(el('option', { value: '' }, first), ...values.map(([v, t]) => el('option', { value: v }, t)));
+  select.value = values.some(([v]) => v === now) ? now : '';
+}
+function row(name, n, failed, bytes) {
+  return el('span', { className: 'cols' }, el('span', {}, name), el('span', { className: 'num' }, times(n)),
+    el('span', { className: 'num bad extra' }, failed ? failed + ' failed' : ''), el('span', { className: 'num extra' }, size(bytes)));
+}
+function site(s) {
+  const ports = s.ports.length ? ':' + s.ports.join(', ') : '';
+  return el('div', { className: 'site' }, row(s.name + ports, s.connections, s.failed, s.sent + s.received),
+    el('div', { className: 'soft' }, s.how.join('; ') + (s.how.length ? ' · ' : '') + 'last ' + when(s.last)),
+    ...s.pages.map(p => el('div', { className: 'page' }, p)));
+}
+function group(d, g) {
+  const key = d.id + ' ' + g.name;
+  const e = el('details', { open: open.has(key) },
+    el('summary', {}, row(g.name + (g.sites.length > 1 ? ` (${g.sites.length} sites)` : ''), g.connections, g.failed, g.sent + g.received)),
+    ...g.sites.map(site));
+  e.ontoggle = () => e.open ? open.add(key) : open.delete(key);
+  return e;
+}
+function device(d) {
+  const button = (text, act, main) => el('button', { type: 'button', className: main ? 'main' : '', onclick: act }, text);
+  const allow = choice => () => change('device', { id: d.id, choice });
+  const waits = !d.choice;
+  const text = waits ? 'Has not chosen yet. What it connects to is not shown or saved. Allow it only if it is yours, or its user agrees.'
+    : d.choice === 'private' ? 'Chose not to be shown.'
+    : d.groups.length ? '' : 'Nothing in this period.';
+  return el('section', {},
+    el('header', {}, el('h2', {}, d.name), el('span', { className: 'soft' }, d.user),
+      el('span', { className: 'soft' }, d.received + d.sent ? `${size(d.received) || '0 B'} received, ${size(d.sent) || '0 B'} sent` : ''),
+      el('span', { className: 'end row' }, waits ? button('Allow', allow('show'), true) : null,
+        button('Name', () => rename(d)),
+        d.choice === 'show' ? button('Stop and delete', () => {
+          if (confirm(`Stop showing ${d.name} and delete what was saved about it?`)) allow('private')();
+        }) : null,
+        d.choice ? button('Ask again', () => {
+          if (confirm(`Forget ${d.name}, delete what was saved about it, and ask it again?`)) change('device', { id: d.id, forget: true });
+        }) : null)),
+    text ? el('p', { className: 'soft' }, text) : null, ...d.groups.map(g => group(d, g)));
+}
+function rename(d) {
+  $('newname').value = d.name; $('newuser').value = d.user;
+  $('edit').returnValue = '';
+  $('edit').onclose = () => {
+    if ($('edit').returnValue === 'save') change('device', { id: d.id, name: $('newname').value, user: $('newuser').value });
+  };
+  $('edit').showModal();
+}
+let last = '';
+async function load() {
+  let data;
+  try {
+    data = await send('data', { device: $('device').value, user: $('user').value, site: $('site').value.trim(),
+      hours: +$('hours').value, failed: $('failed').checked });
+  } catch {
+    $('problem').textContent = 'The program behind this page has stopped. Run "hotspot-probe show" again.';
+    return;
+  }
+  const text = JSON.stringify(data);
+  // Leave the page alone while nothing changes, so that text can be selected.
+  if (text === last) return;
+  last = text;
+  choices($('device'), 'All devices', data.all.map(d => [d.id, d.name]));
+  choices($('user'), 'Everyone', [...new Set(data.all.map(d => d.user).filter(Boolean))].map(u => [u, u]));
+  const order = d => d.choice ? d.choice === 'show' ? 1 : 2 : 0;
+  const devices = data.devices.sort((a, b) => order(a) - order(b));
+  $('devices').replaceChildren(...devices.length ? devices.map(device)
+    : [el('p', {}, 'No devices yet. Start a hotspot with: hotspot-probe share --redirect')]);
+  $('list').replaceChildren(...data.diverts.map(r => el('div', { className: 'row' },
+    el('code', {}, r.from), '→', el('code', {}, r.to),
+    el('button', { type: 'button', onclick: () => change('divert', { from: r.from }) }, 'Remove'))));
+}
+$('filter').oninput = load;
+$('filter').onsubmit = e => e.preventDefault();
+$('add').onsubmit = async e => {
+  e.preventDefault();
+  await change('divert', { from: $('from').value, to: $('to').value });
+  if (!$('problem').textContent) $('add').reset();
+};
+load();
+setInterval(() => { if (!document.hidden) load(); }, 3000);
+</script>
+</html>

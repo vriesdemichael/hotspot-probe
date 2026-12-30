@@ -54,17 +54,24 @@ pub fn networks() -> Vec<(IpAddr, u8)> {
 
 /// The hardware address of a device on a network of this PC, if Windows knows it.
 pub fn hardware_address(device: Ipv4Addr) -> Option<[u8; 6]> {
+    neighbours().into_iter().find(|(ip, _)| *ip == device).map(|(_, address)| address)
+}
+
+/// Every device on this PC's networks that Windows knows, also some that left a while ago.
+pub fn neighbours() -> Vec<(Ipv4Addr, [u8; 6])> {
     let mut table = std::ptr::null_mut();
     unsafe {
         if GetIpNetTable2(AF_INET, &mut table).0 != 0 {
-            return None;
+            return Vec::new();
         }
         let rows = std::slice::from_raw_parts((&raw const (*table).Table).cast::<MIB_IPNET_ROW2>(), (*table).NumEntries as usize);
-        let found = rows.iter().find_map(|r| {
-            let same = r.Address.Ipv4.sin_addr.S_un.S_addr == u32::from_ne_bytes(device.octets());
+        let found = rows.iter().filter_map(|r| {
+            let ip = Ipv4Addr::from(r.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
             let address: [u8; 6] = r.PhysicalAddress[..6].try_into().ok()?;
-            (same && r.PhysicalAddressLength == 6 && address != [0; 6]).then_some(address)
+            // Odd first bytes are for groups of devices.
+            (r.PhysicalAddressLength == 6 && address != [0; 6] && address[0] & 1 == 0).then_some((ip, address))
         });
+        let found = found.collect();
         FreeMibTable(table.cast());
         found
     }

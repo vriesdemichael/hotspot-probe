@@ -136,6 +136,22 @@ impl Hotspot {
         }
     }
 
+    /// Hardware address and name of each device that is connected now, as far as Windows says.
+    pub fn clients(&self) -> Option<Vec<(String, String)>> {
+        let Hotspot::Windows(m) = self else { return None };
+        let clients = m.GetTetheringClients().ok()?;
+        let read = |c: NetworkOperatorTetheringClient| {
+            let address: String = c.MacAddress().ok()?.to_string_lossy();
+            let address: String = address.chars().filter(char::is_ascii_hexdigit).collect();
+            let names = c.HostNames().ok()?.into_iter().filter_map(|n| Some(n.RawName().ok()?.to_string_lossy()));
+            // The list also has the device's address, and names end in Windows' own made-up domain.
+            let name = names.filter(|n| n.parse::<std::net::IpAddr>().is_err()).find(|n| !n.is_empty()).unwrap_or_default();
+            let name = crate::devices::tidy(name.trim_end_matches('.').trim_end_matches(".mshome.net"));
+            (address.len() == 12).then(|| (address.to_ascii_lowercase(), name))
+        };
+        Some(clients.into_iter().filter_map(read).collect())
+    }
+
     /// Windows turns its own hotspot off when no device is connected for a while.
     pub fn turned_off(&self) -> bool {
         matches!(self, Hotspot::Windows(m) if m.TetheringOperationalState().is_ok_and(|s| s == TetheringOperationalState::Off))

@@ -1,6 +1,13 @@
+mod commands;
+mod devices;
+mod divert;
+mod dns;
+mod elsewhere;
 mod hotspot;
 mod http;
 mod intercept;
+mod log;
+mod meter;
 mod names;
 mod proxy;
 mod quic;
@@ -10,8 +17,9 @@ mod server;
 mod store;
 mod sys;
 mod udp;
+mod view;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,13 +33,16 @@ use windows::Win32::System::Console::*;
 use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::core::{BOOL, GUID, HSTRING};
 
+use devices::Gate;
+use divert::Diverts;
 use hotspot::{Band, Credentials, Hotspot, Mode, Res};
 use intercept::{Authority, Intercept};
+use log::What;
 use names::Event;
 use proxy::{Proxy, Watch};
 use redirect::{Divert, Nat};
 use report::{Listened, Report, Run};
-use server::Server;
+use server::{Server, Welcome};
 use store::Store;
 use sys::{Adapter, WifiState};
 
@@ -43,7 +54,21 @@ Usage:
   hotspot-probe test [options]     Start a temporary hotspot and measure it with a phone.
   hotspot-probe check              Look at the hardware and settings. Changes nothing.
   hotspot-probe stop               Turn off a hotspot that was left on.
-  hotspot-probe forget             Delete the saved name, password and certificate.
+  hotspot-probe forget             Delete everything that was saved: name, password, certificate, devices,
+                                   log and diverted sites.
+
+Look at what was seen, also while the hotspot is on in another window:
+  hotspot-probe show               Open a page in the browser.
+  hotspot-probe log [options]      Print it. --device, --user and --site pick, --since 2h (default 1d),
+                                   --failed, --each for every single connection, --json
+  hotspot-probe devices [--json]   List the devices.
+  hotspot-probe device <which> [--name X] [--user X] [--allow | --private | --ask-again]
+
+Have a site answered by another server, for devices that are shown, with --redirect or --proxy:
+  hotspot-probe divert                      List the rules.
+  hotspot-probe divert add <from> <to>      From api.vendor.com, https://api.vendor.com/v1 or *.vendor.com:8883
+                                            to 192.168.1.5:80, http://… or reply:200:text
+  hotspot-probe divert remove <from>
 
 See which sites and ports devices connect to (pick one):
   --names                          Listen along. Nothing to set up on the device, and its traffic is left
@@ -58,6 +83,7 @@ Also see full web addresses, with --proxy or --redirect:
   --all-urls                       Also images, scripts and other parts of pages
 
 Other options:
+  --no-log                         Only show it on screen, save nothing (share keeps it for 7 days)
   --mode windows|direct|both       Which kind of hotspot (share: windows, test: both)
   --band auto|2.4|5|6              Band for the Windows hotspot (default: auto)
   --no-internet                    Skip the internet speed test, which uses Cloudflare
@@ -92,6 +118,7 @@ struct Options {
     see: See,
     urls: bool,
     parts: bool,
+    log: bool,
 }
 
 fn main() -> ExitCode {
@@ -113,6 +140,14 @@ fn main() -> ExitCode {
         }
         Some((&"stop", [])) => stop(),
         Some((&"forget", [])) => forget(),
+        Some((&"log", rest)) => Store::new().and_then(|s| commands::log(rest, &s)),
+        Some((&"devices", rest)) => Store::new().and_then(|s| commands::devices(rest, &s)),
+        Some((&"device", rest)) => Store::new().and_then(|s| commands::device(rest, &s)),
+        Some((&"divert", rest)) => Store::new().and_then(|s| commands::divert(rest, &s)),
+        Some((&"show", rest)) => {
+            ANSWERED.store(true, Relaxed);
+            Store::new().and_then(|s| commands::show(rest, s, &random_hex()))
+        }
         Some((&"test", rest)) => parse(rest, false).map_err(Into::into).and_then(run),
         Some((&"share", rest)) => parse(rest, true).map_err(Into::into).and_then(run),
         None | Some((&("help" | "-h" | "--help"), _)) => {
@@ -132,12 +167,21 @@ fn main() -> ExitCode {
 }
 
 fn parse(args: &[&str], share: bool) -> Result<Options, String> {
-    let mut o =
-        Options { share, modes: Vec::new(), band: Band::Auto, internet: !share, see: See::Nothing, urls: false, parts: false };
+    let mut o = Options {
+        share,
+        modes: Vec::new(),
+        band: Band::Auto,
+        internet: !share,
+        see: See::Nothing,
+        urls: false,
+        parts: false,
+        log: share,
+    };
     let mut it = args.iter();
     while let Some(&arg) = it.next() {
         match arg {
             "--no-internet" if !share => o.internet = false,
+            "--no-log" if share => o.log = false,
             "--urls" => o.urls = true,
             "--all-urls" => (o.urls, o.parts) = (true, true),
             "--names" | "--proxy" | "--redirect" => {
@@ -297,13 +341,22 @@ fn forget() -> Res<()> {
     let store = Store::new()?;
     let certificate = Authority::forget(&store)?;
     let network = store.remove(NETWORK)?;
+    let devices = store.remove(devices::DEVICES)?;
+    let diverts = store.remove(divert::DIVERTS)?;
+    let log = commands::open_log(&store).remove_all()?;
     if certificate {
         println!("The certificate's key is deleted. Also remove the certificate from each device that installed it.");
     }
     if network {
         println!("The hotspot's name and password are deleted. The next one gets new ones.");
     }
-    if !certificate && !network {
+    if devices || log {
+        println!("The devices, their choices and the log are deleted. Devices are asked again.");
+    }
+    if diverts {
+        println!("The diverted sites are deleted.");
+    }
+    if !certificate && !network && !devices && !log && !diverts {
         println!("There was nothing to delete.");
     }
     Ok(())
@@ -454,7 +507,7 @@ type RedirectCounts = Option<Arc<redirect::Counts>>;
 
 fn round(
     r: &Round,
-    keys: &Receiver<()>,
+    keys: &Receiver<String>,
     runs: &mut Vec<Run>,
     redirected: &mut RedirectCounts,
     listened: &mut Option<Listened>,
@@ -477,7 +530,7 @@ fn measure(
     hotspot: &Hotspot,
     creds: &Credentials,
     before: &[Adapter],
-    keys: &Receiver<()>,
+    keys: &Receiver<String>,
     runs: &mut Vec<Run>,
     redirected: &mut RedirectCounts,
     listened: &mut Option<Listened>,
@@ -504,8 +557,23 @@ fn measure(
         None => None,
     };
     let shown_fingerprint = certificate.as_ref().map(|c| c.fingerprint.clone());
-    let server = Server::start(ip, r.token, r.options.internet && has_internet, certificate, tx)?;
-    let watch = Watch { events: events.clone(), intercept };
+    // Measuring is done with one phone in your hand, and saves nothing about it.
+    let asks = share && see != See::Nothing;
+    let mut watch = Watch::new(events.clone(), intercept);
+    let mut log = None;
+    if asks {
+        watch.gate = Gate::new(Store::new()?, redirecting);
+        watch.diverts = Diverts::new(Store::new()?);
+        if r.options.log {
+            let l = commands::open_log(&Store::new()?);
+            l.remove_old(log::KEEP_DAYS)?;
+            log = Some(l);
+        }
+    }
+    let (gate, meters) = (watch.gate.clone(), watch.meters.clone());
+    let days = if log.is_some() { log::KEEP_DAYS } else { 0 };
+    let welcome = asks.then(|| Welcome { gate: gate.clone(), days, secret: random_hex() });
+    let server = Server::start(ip, r.token, r.options.internet && has_internet, certificate, welcome, tx)?;
     let nat = Arc::new(Nat::default());
     let counts = Arc::new(redirect::Counts::default());
     let proxy = match see {
@@ -548,6 +616,17 @@ fn measure(
             println!("     Devices and apps that skip this still have internet, but are not shown here.");
         }
     }
+    if asks {
+        println!("\n  {}. On each device, choose whether to show what it connects to. Until then, that stays hidden.", step());
+        if redirecting {
+            println!("     The page for that opens by itself on most phones and laptops. If not, open:");
+        } else {
+            println!("     Open this page on it:");
+        }
+        println!("     {}\n", server.welcome_url());
+        print_qr(&server.welcome_url());
+        println!("\n     A device without a browser, such as a smart plug, cannot answer. This window lets you allow it.");
+    }
     if let Some(fingerprint) = &shown_fingerprint {
         println!("\n  {}. To see a device's full web addresses, open this page on it:\n     {}\n", step(), server.certificate_url());
         print_qr(&server.certificate_url());
@@ -568,7 +647,11 @@ fn measure(
         println!("     Press Enter here when you are done with this round.\n");
     }
     if see != See::Nothing {
-        println!("  What devices connect to appears below, each combination once. It is not saved.\n");
+        let saved = match days {
+            0 => "It is not saved.".into(),
+            days => format!("It is saved on this PC for {days} days. To\n  look through it, run this in another window: hotspot-probe show"),
+        };
+        println!("  What devices connect to appears below, each combination once. {saved}\n");
     }
     let mut screen = Screen::default();
 
@@ -586,7 +669,59 @@ fn measure(
     let mut proxied = 0;
     let mut logged_failures = 0;
     let mut checked = Instant::now();
-    while !INTERRUPTED.load(Relaxed) && keys.try_recv().is_err() {
+    let mut noted = Instant::now();
+    // When each was first seen, and whether the question was put here already.
+    let mut asked: HashMap<String, (Instant, bool)> = HashMap::new();
+    let mut waiting: Vec<String> = Vec::new();
+    let mut trouble = false;
+    while !INTERRUPTED.load(Relaxed) {
+        match keys.try_recv() {
+            Ok(line) if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") => {
+                // Only those that were named here, not one that joined a moment ago.
+                let named: Vec<_> = asked.iter().filter(|(_, (_, done))| *done).map(|(key, _)| key.clone()).collect();
+                if named.is_empty() {
+                    println!("  There is no question about a device to answer yet.");
+                } else if let Err(e) = gate.allow(&named) {
+                    println!("  ! Could not save that: {e}");
+                } else {
+                    println!("  Allowed. What it connects to is shown from now on.");
+                }
+            }
+            Ok(line) if line.trim().is_empty() => break,
+            Ok(_) => println!("  Only Enter stops the hotspot, and y allows a waiting device."),
+            Err(_) => {}
+        }
+        if asks && noted.elapsed() > Duration::from_secs(1) {
+            noted = Instant::now();
+            let outcome = gate.present(&here(hotspot, ip, prefix)).and_then(|w| {
+                waiting = w;
+                let Some(l) = &mut log else {
+                    meters.collect(|_| None);
+                    return Ok(());
+                };
+                {
+                    let known = |id: &names::Connection| redirect.as_ref().and_then(|d| d.known(id));
+                    note_usage(l, &gate, &meters, known);
+                    l.flush(&gate.all())
+                }
+            });
+            if let Err(e) = outcome
+                && !std::mem::replace(&mut trouble, true)
+            {
+                println!("  ! Could not save to the log: {e}");
+            }
+            let all = gate.all();
+            asked.retain(|key, _| waiting.contains(key));
+            for key in &waiting {
+                let (since, done) = asked.entry(key.clone()).or_insert((Instant::now(), false));
+                // First give someone the time to read the page on it.
+                if since.elapsed() > Duration::from_secs(30) && !std::mem::replace(done, true) {
+                    let name = clean(&all.get(key).map(|d| d.label(key)).unwrap_or_default());
+                    println!("  ? {name} is here but has not chosen yet. Is it yours, and can it not show a page?");
+                    println!("    Then type y and press Enter to allow it.");
+                }
+            }
+        }
         if checked.elapsed() > Duration::from_secs(5) {
             checked = Instant::now();
             if hotspot.turned_off() {
@@ -638,8 +773,26 @@ fn measure(
             }
             runs.push(Run { mode: r.mode, band: r.band, via_proxy, measurement: m, bluetooth_failures: new });
         }
-        for line in happened.try_iter().filter_map(|e| screen.line(e)) {
-            println!("  {line}");
+        for e in happened.try_iter() {
+            // The one place everything passes before it is shown or saved.
+            if e.device().is_some_and(|d| !gate.shows(d)) {
+                continue;
+            }
+            if let (Some(l), Some(key)) = (&mut log, e.device().and_then(|d| gate.key(d))) {
+                match &e {
+                    Event::Connection(s) => {
+                        l.add(&key, What::Connection { site: s.name.clone(), port: s.port, how: s.how.clone() });
+                    }
+                    Event::Page { method, url, .. } => {
+                        l.add(&key, What::Page { method: method.clone(), url: url.clone() });
+                    }
+                    Event::Note(_) => {}
+                }
+            }
+            let label = e.device().map(|d| gate.label(d)).unwrap_or_default();
+            if let Some(line) = screen.line(e, &label) {
+                println!("  {line}");
+            }
         }
         if let Some(l) = &listener {
             *listened = Some(Listened { packets_from_devices: l.passing(), names: screen.known.len() });
@@ -656,7 +809,40 @@ fn measure(
             hinted = true;
         }
     }
+    if let Some(l) = &mut log {
+        note_usage(l, &gate, &meters, |id| redirect.as_ref().and_then(|d| d.known(id)));
+        l.flush(&gate.all())?;
+    }
     Ok(())
+}
+
+fn note_usage(
+    log: &mut log::Log,
+    gate: &Gate,
+    meters: &meter::Meters,
+    known: impl Fn(&names::Connection) -> Option<String>,
+) {
+    for u in meters.collect(known) {
+        if let (true, Some(key)) = (gate.shows(u.device), gate.key(u.device)) {
+            log.add(&key, What::Usage { site: u.site, sent: u.sent, received: u.received });
+        }
+    }
+}
+
+/// The devices on the hotspot: hardware address, name and address.
+fn here(hotspot: &Hotspot, ip: Ipv4Addr, prefix: u8) -> Vec<(String, String, Option<Ipv4Addr>)> {
+    let near = |(other, _): &(Ipv4Addr, _)| *other != ip && sys::overlaps((*other, 32), (ip, prefix));
+    let known: Vec<_> = sys::neighbours().into_iter().filter(near).map(|(ip, a)| (devices::key(a), ip)).collect();
+    match hotspot.clients() {
+        Some(clients) => clients
+            .into_iter()
+            .map(|(key, name)| {
+                let ip = known.iter().find(|(k, _)| *k == key).map(|(_, ip)| *ip);
+                (key, name, ip)
+            })
+            .collect(),
+        None => known.into_iter().map(|(key, ip)| (key, String::new(), Some(ip))).collect(),
+    }
 }
 
 /// Decides what is worth a line, so that each thing is shown once.
@@ -666,13 +852,14 @@ struct Screen {
 }
 
 impl Screen {
-    fn line(&mut self, e: Event) -> Option<String> {
+    /// `device` is what to call it.
+    fn line(&mut self, e: Event, device: &str) -> Option<String> {
         let line = match e {
             Event::Note(text) => return Some(clean(&format!("· {text}"))),
-            Event::Connection(s) if s.port == 0 => format!("{:<15}  {}  ({})", s.device, s.name, s.how),
-            Event::Connection(s) => format!("{:<15}  {}:{}  ({})", s.device, s.name, s.port, s.how),
-            Event::Page { device, method, url } if method == "GET" => format!("{device:<15}  {url}"),
-            Event::Page { device, method, url } => format!("{device:<15}  {method} {url}"),
+            Event::Connection(s) if s.port == 0 => format!("{device:<15}  {}  ({})", s.name, s.how),
+            Event::Connection(s) => format!("{device:<15}  {}:{}  ({})", s.name, s.port, s.how),
+            Event::Page { method, url, .. } if method == "GET" => format!("{device:<15}  {url}"),
+            Event::Page { method, url, .. } => format!("{device:<15}  {method} {url}"),
         };
         if self.known.len() >= 50_000 {
             self.known.clear();
@@ -757,12 +944,12 @@ fn enable_colours() {
     }
 }
 
-fn watch_enter() -> Receiver<()> {
+fn watch_enter() -> Receiver<String> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut line = String::new();
         while matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
-            if tx.send(()).is_err() {
+            if tx.send(std::mem::take(&mut line)).is_err() {
                 break;
             }
         }
@@ -819,14 +1006,15 @@ mod tests {
     fn each_thing_is_shown_once() {
         let mut s = Screen::default();
         let device = Ipv4Addr::new(192, 168, 137, 20);
+        let name = "192.168.137.20";
         let seen = |port| Event::Connection(names::Seen { device, name: "a.example".into(), port, how: "secure".into() });
-        assert_eq!(s.line(seen(443)).unwrap(), "192.168.137.20   a.example:443  (secure)");
-        assert_eq!(s.line(seen(443)), None);
-        assert_eq!(s.line(seen(0)).unwrap(), "192.168.137.20   a.example  (secure)");
-        assert_eq!(s.line(Event::Note("a\x1b[2J\u{9b}b".into())).unwrap(), "· a·[2J·b");
+        assert_eq!(s.line(seen(443), name).unwrap(), "192.168.137.20   a.example:443  (secure)");
+        assert_eq!(s.line(seen(443), name), None);
+        assert_eq!(s.line(seen(0), name).unwrap(), "192.168.137.20   a.example  (secure)");
+        assert_eq!(s.line(Event::Note("a\x1b[2J\u{9b}b".into()), "").unwrap(), "· a·[2J·b");
         let page = |m: &str| Event::Page { device, method: m.into(), url: "https://a.example/x".into() };
-        assert_eq!(s.line(page("GET")).unwrap(), "192.168.137.20   https://a.example/x");
-        assert_eq!(s.line(page("POST")).unwrap(), "192.168.137.20   POST https://a.example/x");
+        assert_eq!(s.line(page("GET"), name).unwrap(), "192.168.137.20   https://a.example/x");
+        assert_eq!(s.line(page("POST"), name).unwrap(), "192.168.137.20   POST https://a.example/x");
     }
 
     #[test]
