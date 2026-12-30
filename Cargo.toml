@@ -2,7 +2,9 @@
 name = "hotspot-probe"
 version = "0.1.0"
 edition = "2024"
-description = "Find out how well a Windows PC can act as a Wi-Fi hotspot, and what is holding it back"
+description = "A Windows hotspot that shows what your devices connect to"
+license = "Apache-2.0"
+repository = "https://github.com/vriesdemichael/hotspot-probe"
 
 [dependencies]
 qrcode = { version = "0.15.0", default-features = false }

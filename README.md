@@ -1,7 +1,25 @@
 # hotspot-probe
 
-Turns a Windows PC into a Wi-Fi hotspot, shows what the connected devices reach, and measures
-what limits the speed: the radio, or the way Windows shares the connection.
+Turns a Windows PC into a Wi-Fi hotspot and shows what the devices on it connect to. For finding out why an
+app or a smart device does not work, what it talks to, and what limits the speed.
+
+It needs a Wi-Fi card and one more connection, such as a cable. It installs no network adapter and leaves no
+driver behind.
+
+## What it is for, and what not
+
+This is a tool for **your own devices, and for people who know and agree**.
+
+- It only sees devices that join the hotspot it starts, with the password it shows. It cannot look into other
+  networks.
+- By default it shows names and ports, such as `example.com:443`. The contents of secure traffic stay secret.
+- Full web addresses need a certificate that the device's owner installs, and a button that the owner taps.
+  Nothing on this side can turn that on for them.
+- It does not hide itself, and it does not try to get around apps that refuse its certificate.
+
+Watching other people's traffic without their consent is illegal in many countries. Do not use it for that.
+
+## Use
 
 ```powershell
 hotspot-probe share    # a hotspot to use, with a fixed name and password
@@ -10,6 +28,8 @@ hotspot-probe check    # look at the hardware and settings, change nothing
 hotspot-probe stop     # turn off a hotspot that was left on
 hotspot-probe forget   # delete the saved name, password and certificate
 ```
+
+Windows 11 on x64 is what it is tested on.
 
 ## See what devices connect to
 
@@ -35,7 +55,8 @@ With `--mode direct --proxy` there is no other way out. The proxy uses port 8888
 setting on the device can stay. Remove it before using the device without this program.
 
 `--names` and `--redirect` need `WinDivert.dll` and `WinDivert64.sys` (2.2.2-A) in `vendor/windivert`, or in a
-`windivert` folder next to the program. `tools/try-windivert.ps1` checks whether Windows accepts the driver.
+`windivert` folder next to the program. They are not included here: get them from
+[WinDivert](https://github.com/basil00/WinDivert/releases), which has its own licence. `tools/try-windivert.ps1` checks whether Windows accepts the driver.
 
 ### Full web addresses
 
@@ -97,3 +118,8 @@ skipped by default. Run them by name with `-- --ignored --nocapture`:
 
 - `page_in_browser`: try the phone page without a hotspot
 - `full_addresses_of_real_websites`: visit real websites through the decryption
+- `full_addresses_in_firefox`: the same in Firefox, with a temporary profile
+
+## Licence
+
+Apache 2.0, see [LICENSE](LICENSE).

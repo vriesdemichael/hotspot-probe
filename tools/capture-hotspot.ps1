@@ -54,6 +54,6 @@ else {
         Get-NetIPInterface -AddressFamily IPv4 -IncludeAllCompartments | Format-Table InterfaceAlias, ifIndex, CompartmentId, Forwarding, WeakHostSend, WeakHostReceive, InterfaceMetric, ConnectionState -AutoSize | Out-String -Width 200
         Get-NetRoute -AddressFamily IPv4 -IncludeAllCompartments | Format-Table DestinationPrefix, NextHop, InterfaceAlias, CompartmentId, RouteMetric -AutoSize | Out-String -Width 200
     } | Out-File "$out\sharing.txt" -Encoding utf8
-    Write-Host "`nSaved. Go back to the chat and say it's done." -ForegroundColor Green
+    Write-Host "`nSaved in $out" -ForegroundColor Green
 }
 Read-Host "`nPress Enter to close this window"

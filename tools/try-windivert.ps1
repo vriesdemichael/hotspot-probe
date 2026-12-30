@@ -64,6 +64,6 @@ else {
     else { Say 'Network settings before and after: identical' Green }
     Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-CodeIntegrity/Operational'; StartTime = $started } -ErrorAction SilentlyContinue |
         Where-Object Message -match 'WinDivert' | ForEach-Object { Say "Windows log $($_.Id): $($_.Message)" }
-    Write-Host "`nSaved. Go back to the chat and say it's done." -ForegroundColor Cyan
+    Write-Host "`nSaved in $out" -ForegroundColor Cyan
 }
 if (-not $DryRun) { Read-Host "`nPress Enter to close this window" }
