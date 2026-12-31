@@ -288,6 +288,10 @@ struct Filters {
     lookups: String,
     /// What devices ask Windows.
     questions: String,
+    /// Answers that reach a device straight from the internet. Connection sharing takes a device's
+    /// packets before WinDivert does and sends them on as well, so sites answer those too. Such an
+    /// answer (mostly a reset) fits the connection that the device has with us, and would end it.
+    stray: String,
 }
 
 /// What to get copies of, for the network and the forwarding layer: all that devices send, and of
@@ -338,6 +342,7 @@ fn filters(listener: SocketAddrV4, prefix: u8, nearby: &[(IpAddr, u8)]) -> Filte
     let ranges = special.iter().chain(own.iter().take(8));
     let public =
         ranges.map(|(a, b)| format!("(ip.DstAddr < {a} or ip.DstAddr > {b})")).collect::<Vec<_>>().join(" and ");
+    let from_public = public.replace("ip.DstAddr", "ip.SrcAddr");
     let to_web = format!("{from_device} and {public}");
     Filters {
         network: format!(
@@ -346,6 +351,8 @@ fn filters(listener: SocketAddrV4, prefix: u8, nearby: &[(IpAddr, u8)]) -> Filte
             listener.port()
         ),
         forward: format!("ip and (tcp or udp) and {to_web}"),
+        // Windows' connection sharing injects these, so WinDivert calls them impostors.
+        stray: format!("ip and (tcp or udp) and ip.DstAddr >= {first} and ip.DstAddr <= {last} and {from_public}"),
         questions: format!("inbound and ip and udp.DstPort == 53 and ip.DstAddr == {} and {from_device}", listener.ip()),
         lookups: format!("outbound and ip and udp.SrcPort == 53 and ip.DstAddr >= {first} and ip.DstAddr <= {last}"),
     }
@@ -362,6 +369,8 @@ pub struct Counts {
     pub new_connections: AtomicU64,
     pub replies: AtomicU64,
     pub replies_unknown: AtomicU64,
+    /// Answers that sites sent to a device directly. Those are stopped.
+    pub stray: AtomicU64,
     pub largest_packet: AtomicU64,
     pub send_errors: AtomicU64,
     pub last_send_error: AtomicU32,
@@ -401,7 +410,7 @@ impl Counts {
         *self.last_website_error.lock().unwrap() = Some(format!("{:?}, code {:?}", e.kind(), e.raw_os_error()));
     }
 
-    fn note(&self, device: SocketAddrV4, from_device: bool, p: &Packet) {
+    fn note(&self, device: SocketAddrV4, arrow: &str, p: &Packet) {
         const MAX_LINES: usize = 240;
         const PER_CONNECTION: usize = 24;
         let mut t = self.trace.lock().unwrap();
@@ -417,9 +426,19 @@ impl Counts {
             return;
         }
         let ms = t.started.get_or_insert_with(Instant::now).elapsed().as_millis();
-        let arrow = if from_device { "phone->" } else { "<-pc" };
         let port = if p.opens_connection() { format!(" port={}", p.destination().port()) } else { String::new() };
         t.lines.push(format!("{ms}ms{tag}{arrow} {} data={}{port}", p.flags(), p.data_len()));
+    }
+}
+
+impl Counts {
+    fn stray(&self, packets: &[u8]) {
+        for p in split(packets) {
+            self.stray.fetch_add(1, Relaxed);
+            if let Some(p) = Packet::new(&mut p.to_vec()) {
+                self.note(p.destination(), "<-site", &p);
+            }
+        }
     }
 }
 
@@ -508,6 +527,10 @@ impl Divert {
         let forward = me.open(&filters.forward, LAYER_FORWARD, 0)?;
         let lookups = me.open(&filters.lookups, LAYER_NETWORK, SNIFF)?;
         let questions = me.open(&filters.questions, LAYER_NETWORK, 0)?;
+        let stray = me.open(&filters.stray, LAYER_FORWARD, 0)?;
+        // Not sent on, so this is where they stop.
+        let c = counts.clone();
+        me.threads.push(std::thread::spawn(move || receive(api, stray, |packets, _| c.stray(packets))));
 
         for (from, forwarding) in [(network, false), (forward, true)] {
             let counts = counts.clone();
@@ -744,9 +767,9 @@ impl Route {
             counts.largest_packet.fetch_max(len as u64, Relaxed);
             if let Some(p) = Packet::new(packet) {
                 if p.source() != self.listener {
-                    counts.note(p.source(), true, &p);
+                    counts.note(p.source(), "phone->", &p);
                 } else if let Some((device, _)) = self.nat.meant(p.destination()) {
-                    counts.note(device, false, &p);
+                    counts.note(device, "<-pc", &p);
                 }
             }
             let keep = match rewrite(packet, self.listener, &self.nat) {
@@ -929,7 +952,7 @@ mod tests {
         let f = filters(a(LISTENER), 24, &nearby);
         let (near, far) = listening_filters(*a(LISTENER).ip(), 24);
         let all = [&f.network, &f.lookups, &near].map(|t| (t, LAYER_NETWORK));
-        for (text, layer) in all.into_iter().chain([(&f.forward, LAYER_FORWARD), (&far, LAYER_FORWARD)]) {
+        for (text, layer) in all.into_iter().chain([&f.forward, &far, &f.stray].map(|t| (t, LAYER_FORWARD))) {
             let c = CString::new(text.as_str()).unwrap();
             let (mut why, mut at) = (std::ptr::null(), 0);
             let ok = unsafe { compile(c.as_ptr(), layer, std::ptr::null_mut(), 0, &mut why, &mut at) };
@@ -964,6 +987,15 @@ mod tests {
         assert!(matches(&f.lookups, OUTBOUND, udp("192.168.137.1:53", PHONE)));
         assert!(!matches(&f.lookups, OUTBOUND, udp("192.168.137.1:53", "192.168.0.7:9")));
         assert!(!matches(&f.lookups, OUTBOUND, udp("192.168.137.1:54", PHONE)));
+        // What sites send a device themselves is stopped, but not what we, the PC or the local network send it.
+        const IMPOSTOR: u32 = 1 << 19;
+        for p in [packet(SITE, PHONE, 0x12), udp(SITE, PHONE)] {
+            assert!(matches(&f.stray, LAYER_FORWARD | IMPOSTOR, p.clone()) && matches(&f.stray, LAYER_FORWARD, p));
+        }
+        for from in ["192.168.137.1:53", LISTENER, "192.168.0.1:80", "10.0.0.1:80"] {
+            assert!(!matches(&f.stray, LAYER_FORWARD | IMPOSTOR, packet(from, PHONE, 0x12)), "{from}");
+        }
+        assert!(!matches(&f.stray, LAYER_FORWARD | IMPOSTOR, packet(PHONE, SITE, 2)));
         // Listening: everything from devices, and only a few answers.
         for p in [packet(PHONE, SITE, 2), udp(PHONE, SITE), udp(PHONE, "192.168.137.1:53")] {
             assert!(matches(&near, 0, p.clone()) && matches(&far, LAYER_FORWARD, p));

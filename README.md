@@ -51,6 +51,9 @@ With `--redirect` a device has no internet until its user chooses, and most phon
 that by themselves, like on hotel Wi-Fi. With the other two you open the page through a QR code. A choice is
 remembered per device. `test` is for one phone in your own hand: it does not ask, and saves nothing.
 
+Known gap: Windows' internet sharing also sends the packets of a device out by itself. With `--redirect` the
+answers to those are stopped, so nothing loads before the user chooses, but sites can see the attempts.
+
 ### Look through it
 
 `share` keeps what it sees for 7 days, on this PC only (`--no-log` turns that off). Older days are deleted while the
