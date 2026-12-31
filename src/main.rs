@@ -60,7 +60,9 @@ Usage:
 Look at what was seen, also while the hotspot is on in another window:
   hotspot-probe show               Open a page in the browser.
   hotspot-probe log [options]      Print it. --device, --user and --site pick, --since 2h (default 1d),
-                                   --failed, --each for every single connection, --json
+                                   --session, --failed, --each for every single connection, --json
+  hotspot-probe session            Start a new session: log --session only shows what comes after it.
+                                   With --delete-log, everything seen before is deleted too
   hotspot-probe devices [--json]   List the devices.
   hotspot-probe device <which> [--name X] [--user X] [--allow | --private | --ask-again]
 
@@ -141,6 +143,7 @@ fn main() -> ExitCode {
         Some((&"stop", [])) => stop(),
         Some((&"forget", [])) => forget(),
         Some((&"log", rest)) => Store::new().and_then(|s| commands::log(rest, &s)),
+        Some((&"session", rest)) => Store::new().and_then(|s| commands::start_session(rest, &s)),
         Some((&"devices", rest)) => Store::new().and_then(|s| commands::devices(rest, &s)),
         Some((&"device", rest)) => Store::new().and_then(|s| commands::device(rest, &s)),
         Some((&"divert", rest)) => Store::new().and_then(|s| commands::divert(rest, &s)),
@@ -343,6 +346,7 @@ fn forget() -> Res<()> {
     let network = store.remove(NETWORK)?;
     let devices = store.remove(devices::DEVICES)?;
     let diverts = store.remove(divert::DIVERTS)?;
+    store.remove(commands::SESSION)?;
     let log = commands::open_log(&store).remove_all()?;
     if certificate {
         println!("The certificate's key is deleted. Also remove the certificate from each device that installed it.");

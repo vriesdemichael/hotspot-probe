@@ -18,6 +18,8 @@ use crate::store::Store;
 use crate::view::{self, Filter};
 
 pub const LOG: &str = "log";
+/// When the owner of this PC last started a new session.
+pub const SESSION: &str = "session";
 const PAGE: &str = include_str!("show.html");
 const MAX_BODY: u64 = 64 * 1024;
 
@@ -33,6 +35,45 @@ fn read_log(store: &Store) -> Log {
     log
 }
 
+/// From here on, `--session` and the page only show what is new. Older things stay in the log.
+fn new_session(store: &Store) -> Res<()> {
+    store.save(SESSION, &now())
+}
+
+fn session(store: &Store) -> Option<u64> {
+    store.load(SESSION)
+}
+
+/// Deletes what was seen of every device. Their names and choices stay.
+fn delete_log(store: &Store) -> Res<()> {
+    let log = open_log(store);
+    let mut tries = 0;
+    // The hotspot may just be writing to it.
+    while let Err(e) = log.remove_all() {
+        tries += 1;
+        if tries == 10 {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    new_session(store)
+}
+
+pub fn start_session(args: &[&str], store: &Store) -> Res<()> {
+    match args {
+        [] => {
+            new_session(store)?;
+            println!("Started. See only what is new with: hotspot-probe log --session");
+        }
+        ["--delete-log"] => {
+            delete_log(store)?;
+            println!("The log is deleted, and a new session started. Devices keep their names and choices.");
+        }
+        _ => return Err("session only takes --delete-log".into()),
+    }
+    Ok(())
+}
+
 fn all_devices(store: &Store) -> All {
     store.load(DEVICES).unwrap_or_default()
 }
@@ -42,17 +83,18 @@ fn print(value: &impl serde::Serialize) -> Res<()> {
     Ok(())
 }
 
-/// `log [--device X] [--user X] [--site X] [--since 1d] [--failed] [--each] [--json]`
+/// `log [--device X] [--user X] [--site X] [--since 1d | --session] [--failed] [--each] [--json]`
 pub fn log(args: &[&str], store: &Store) -> Res<()> {
     let devices = all_devices(store);
     let (mut f, mut since) = (Filter::default(), Duration::from_secs(24 * 3600));
-    let (mut json, mut each) = (false, false);
+    let (mut json, mut each, mut in_session) = (false, false, false);
     let mut it = args.iter();
     while let Some(&arg) = it.next() {
         let mut value = || it.next().map(|v| v.to_string()).ok_or(format!("{arg} needs a value"));
         match arg {
             "--json" => json = true,
             "--each" => each = true,
+            "--session" => in_session = true,
             "--failed" => f.failed = true,
             "--device" => f.device = Some(find(&devices, &value()?)?),
             "--user" => f.user = Some(value()?),
@@ -61,7 +103,10 @@ pub fn log(args: &[&str], store: &Store) -> Res<()> {
             other => return Err(format!("unknown option {other}").into()),
         }
     }
-    f.since = now().saturating_sub(since.as_millis() as u64);
+    f.since = match in_session {
+        true => session(store).ok_or("there is no session yet. Start one with: hotspot-probe session")?,
+        false => now().saturating_sub(since.as_millis() as u64),
+    };
     let log = read_log(store);
     if each {
         let lines = view::lines(&devices, &log, &f);
@@ -257,6 +302,8 @@ struct Wanted {
     user: String,
     site: String,
     hours: u64,
+    /// Since the latest session started, instead of `hours`.
+    session: bool,
     failed: bool,
 }
 
@@ -287,6 +334,8 @@ impl Page {
                 ("POST", "data") => self.data(&body),
                 ("POST", "device") => self.change(&body),
                 ("POST", "divert") => self.divert(&body),
+                ("POST", "session") => new_session(&self.store).map(|()| json!({})),
+                ("POST", "delete") => delete_log(&self.store).map(|()| json!({})),
                 _ => return respond(&mut out, "404 Not Found", "text/plain", b"not found", true),
             };
             let (status, answer) = match answer {
@@ -300,18 +349,19 @@ impl Page {
 
     fn data(&self, body: &[u8]) -> Res<Value> {
         let w: Wanted = serde_json::from_slice(body)?;
+        let session = session(&self.store);
         let given = |s: String| Some(s).filter(|s| !s.is_empty());
         let f = Filter {
             device: given(w.device),
             user: given(w.user),
             site: given(w.site),
-            since: now().saturating_sub(w.hours.min(24 * 365) * 3_600_000),
+            since: session.filter(|_| w.session).unwrap_or(now().saturating_sub(w.hours.min(24 * 365) * 3_600_000)),
             failed: w.failed,
         };
         let devices = all_devices(&self.store);
         let every: Vec<_> = devices.iter().map(|(id, d)| json!({ "id": id, "name": d.label(id), "user": d.user })).collect();
         let shown = view::summary(&devices, &read_log(&self.store), &f);
-        Ok(json!({ "all": every, "devices": shown, "diverts": rules(&self.store) }))
+        Ok(json!({ "all": every, "devices": shown, "diverts": rules(&self.store), "session": session.map(view::time) }))
     }
 
     fn change(&self, body: &[u8]) -> Res<Value> {
@@ -369,6 +419,19 @@ mod tests {
         ask("/tok/divert", &own, r#"{"from":"a.example"}"#);
         assert!(!ask("/tok/data", &own, r#"{"hours":1}"#).contains("reply:204"));
 
+        // A new session hides what came before it, and keeps it.
+        let site = "play.googleapis.com";
+        assert!(data.contains("\"session\":null"));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(ask("/tok/session", &own, "{}").starts_with("HTTP/1.1 200"));
+        let new = ask("/tok/data", &own, r#"{"session":true}"#);
+        assert!(!new.contains(site) && new.contains("Pixel-9") && !new.contains("\"session\":null"));
+        assert!(ask("/tok/data", &own, r#"{"hours":24}"#).contains(site));
+        assert!(ask("/tok/delete", &own, "{}").starts_with("HTTP/1.1 200"));
+        let gone = ask("/tok/data", &own, r#"{"hours":24}"#);
+        assert!(!gone.contains(site) && gone.contains("Pixel-9"));
+        example(&store());
+
         // Not showing a device anymore also deletes what was saved.
         assert!(ask("/tok/device", &own, r#"{"id":"02000000aa01","choice":"private"}"#).starts_with("HTTP/1.1 200"));
         assert!(!folder.join(LOG).join("02000000aa01").exists());
@@ -393,6 +456,12 @@ mod tests {
         for bad in [&["--device", "nobody"][..], &["--since", "x"], &["--since"], &["--bad"]] {
             assert!(log(bad, &s).is_err(), "{bad:?}");
         }
+        assert!(log(&["--session"], &s).is_err() && start_session(&["x"], &s).is_err());
+        start_session(&[], &s).unwrap();
+        log(&["--session", "--json"], &s).unwrap();
+        assert!(!open_log(&s).read("02000000aa01", 0).is_empty());
+        start_session(&["--delete-log"], &s).unwrap();
+        assert!(open_log(&s).read("02000000aa01", 0).is_empty() && all_devices(&s).len() == 4);
         device(&["pixel", "--name", "Work phone", "--user", "Ann"], &s).unwrap();
         assert!(device(&["pixel"], &s).is_err() && device(&[], &s).is_err());
         assert_eq!(all_devices(&s)["02000000aa01"].name, "Work phone");

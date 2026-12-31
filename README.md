@@ -61,9 +61,13 @@ administrator, and it works while the hotspot is on in another window:
 hotspot-probe show                              # a page in the browser, with filters
 hotspot-probe log --device tv --since 12h       # the same in the terminal
 hotspot-probe log --failed --each               # every failed connection, with its time
+hotspot-probe session                           # start fresh: log --session shows only what comes after this
 hotspot-probe devices
 hotspot-probe device 1a2b --name "TV" --user "Living room"
 ```
+
+The page has a button for a new session too. That keeps what was there before, under the other periods. To delete it,
+use "Delete log" on the page or `hotspot-probe session --delete-log`; devices keep their names and choices.
 
 Sites are grouped by whom they belong to. How much data they took is only known with `--redirect` and
 `--proxy`. The log is found by the Windows user that started the hotspot, so if you become administrator with

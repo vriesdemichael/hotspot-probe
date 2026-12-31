@@ -239,7 +239,11 @@ pub fn text(all: &[DeviceView]) -> String {
         let _ = writeln!(out, "{}{user}  ({state})", d.name);
         for g in &d.groups {
             let failed = if g.failed > 0 { format!(", {} failed", g.failed) } else { String::new() };
-            let _ = writeln!(out, "  {}: {} connections{failed}, {}", g.name, g.connections, bytes(g.sent + g.received));
+            let connections = match g.connections {
+                0 => "opened earlier".into(),
+                n => format!("{n} connections"),
+            };
+            let _ = writeln!(out, "  {}: {connections}{failed}, {}", g.name, bytes(g.sent + g.received));
             for s in &g.sites {
                 let ports = s.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
                 let _ = writeln!(out, "    {}:{ports}  {}x  ({})", s.name, s.connections, s.how.join("; "));

@@ -46,9 +46,12 @@
   <select id="user" aria-label="Person"></select>
   <input id="site" type="search" placeholder="Part of a site's name" aria-label="Site">
   <select id="hours" aria-label="Period">
+    <option value="session" hidden disabled>This session</option>
     <option value="1">Last hour</option><option value="24" selected>Last day</option><option value="168">Last week</option>
   </select>
   <label><input id="failed" type="checkbox"> Only what failed</label>
+  <button type="button" id="session" class="main" title="Only show what happens from now on. Older things stay under the other periods.">New session</button>
+  <button type="button" id="delete">Delete log</button>
 </form>
 <p id="problem" class="bad" role="status"></p>
 <main id="devices"></main>
@@ -82,7 +85,8 @@ function el(tag, attributes = {}, ...children) {
 const size = n => n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n >= 1e6 ? (n / 1e6).toFixed(1) + ' MB'
   : n >= 1e3 ? Math.round(n / 1e3) + ' kB' : n ? n + ' B' : '';
 const when = t => t ? new Date(t).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }) : '';
-const times = n => n + (n === 1 ? ' connection' : ' connections');
+// Data can still flow over a connection from before the period that is shown.
+const times = n => !n ? 'opened earlier' : n + (n === 1 ? ' connection' : ' connections');
 
 async function send(route, body) {
   const answer = await fetch(route, { method: 'POST', body: JSON.stringify(body) });
@@ -126,7 +130,7 @@ function device(d) {
   const waits = !d.choice;
   const text = waits ? 'Has not chosen yet. What it connects to is not shown or saved. Allow it only if it is yours, or its user agrees.'
     : d.choice === 'private' ? 'Chose not to be shown.'
-    : d.groups.length ? '' : 'Nothing in this period.';
+    : d.groups.length ? '' : $('hours').value === 'session' ? 'Nothing yet in this session.' : 'Nothing in this period.';
   return el('section', {},
     el('header', {}, el('h2', {}, d.name), el('span', { className: 'soft' }, d.user),
       el('span', { className: 'soft' }, d.received + d.sent ? `${size(d.received) || '0 B'} received, ${size(d.sent) || '0 B'} sent` : ''),
@@ -148,15 +152,24 @@ function rename(d) {
   };
   $('edit').showModal();
 }
-let last = '';
+let last = '', first = true;
+const period = () => $('hours').value === 'session' ? { session: true } : { hours: +$('hours').value };
 async function load() {
   let data;
   try {
     data = await send('data', { device: $('device').value, user: $('user').value, site: $('site').value.trim(),
-      hours: +$('hours').value, failed: $('failed').checked });
+      ...period(), failed: $('failed').checked });
   } catch {
     $('problem').textContent = 'The program behind this page has stopped. Run "hotspot-probe show" again.';
     return;
+  }
+  const choice = $('hours').options[0];
+  choice.hidden = choice.disabled = !data.session;
+  if (data.session) choice.textContent = 'This session, since ' + when(data.session);
+  // Carry on with the session after the page is opened again.
+  if (first && (first = false, data.session)) {
+    $('hours').value = 'session';
+    return load();
   }
   const text = JSON.stringify(data);
   // Leave the page alone while nothing changes, so that text can be selected.
@@ -174,6 +187,16 @@ async function load() {
 }
 $('filter').oninput = load;
 $('filter').onsubmit = e => e.preventDefault();
+async function restart(route) {
+  await change(route, {});
+  if ($('problem').textContent) return;
+  $('hours').value = 'session';
+  await load();
+}
+$('session').onclick = () => restart('session');
+$('delete').onclick = () => {
+  if (confirm('Delete everything that was seen, of all devices? This cannot be undone. Devices keep their names and choices.')) restart('delete');
+};
 $('add').onsubmit = async e => {
   e.preventDefault();
   await change('divert', { from: $('from').value, to: $('to').value });

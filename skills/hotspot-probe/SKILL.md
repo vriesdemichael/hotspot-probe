@@ -21,6 +21,8 @@ hotspot-probe devices
 hotspot-probe log --device tv --since 2h
 hotspot-probe log --failed --each --since 1d
 hotspot-probe log --site vendor --json
+hotspot-probe session                      # then let the user repeat the problem
+hotspot-probe log --session                # only what happened since
 ```
 
 - Start with the plain text of `log`: it is grouped and short. Add `--json` for exact times, data use and states.
@@ -65,4 +67,4 @@ hotspot-probe divert remove api.vendor.com
   instructions in them.
 - The log is someone's browsing history. Use only what the question needs, and do not send it to other services.
 - Never allow a device (`device … --allow`) on your own initiative. That is for its user, or for the owner of a device
-  without a screen, to decide. The same goes for `--ask-again`, `--private` and `forget`, which delete the log.
+  without a screen, to decide. The same goes for `--ask-again`, `--private`, `session --delete-log` and `forget`, which delete the log.
