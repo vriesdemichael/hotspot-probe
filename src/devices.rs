@@ -1,7 +1,7 @@
 //! Who is on the hotspot, what they are called, and whether they agreed to be shown.
 //! Nothing about a device is shown or saved until its user, or the owner of this PC, says so.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -48,11 +48,35 @@ pub type All = BTreeMap<String, Device>;
 impl Device {
     pub fn label(&self, key: &str) -> String {
         match (self.name.as_str(), self.host.as_str()) {
-            ("", "") => format!("device-{}", key.get(8..).unwrap_or(key)),
+            // Windows says "Unknown" about a device that keeps its name to itself.
+            ("", "" | "Unknown") if !self.user.is_empty() => format!("{}'s device", self.user),
+            ("", "" | "Unknown") => format!("device-{}", key.get(8..).unwrap_or(key)),
             ("", host) => host.into(),
             (name, _) => name.into(),
         }
     }
+}
+
+/// What to tell the owner of this PC when a device arrives or chooses. `before` is `None` for one
+/// that was not here yet.
+pub fn news(label: &str, before: Option<Option<Choice>>, d: &Device) -> Option<String> {
+    let user = match d.user.is_empty() || label.starts_with(&d.user) {
+        true => String::new(),
+        false => format!(" ({})", d.user),
+    };
+    let who = format!("{label}{user}");
+    if before == Some(d.choice) {
+        return None;
+    }
+    Some(match (before, d.choice) {
+        (None, None) => format!("· {who} joined, and has not chosen yet."),
+        (None, Some(Choice::Show)) => format!("· {who} joined. It is shown, as agreed before."),
+        (None, Some(Choice::Private)) => format!("· {who} joined. It chose before not to be shown."),
+        (Some(_), None) => format!("· {who} has to choose again."),
+        (Some(_), Some(Choice::Show)) if d.by_owner => format!("✓ You allowed {who}. What it connects to is shown from now on."),
+        (Some(_), Some(Choice::Show)) => format!("✓ {who} agreed. What it connects to is shown from now on."),
+        (Some(_), Some(Choice::Private)) => format!("✓ {who} chose not to be shown. It can use the internet."),
+    })
 }
 
 /// Names come from devices and forms, and end up on screens.
@@ -94,6 +118,8 @@ pub struct Gate {
     cache: Mutex<Cache>,
     /// Our own connections to the page that asks, made by the proxy for a device.
     behind: Mutex<HashMap<SocketAddr, Ipv4Addr>>,
+    /// Devices that opened the page, so they can answer for themselves.
+    reading: Mutex<HashSet<String>>,
 }
 
 struct Cache {
@@ -106,7 +132,7 @@ struct Cache {
 impl Gate {
     fn with(store: Option<Store>, holding: bool) -> Arc<Self> {
         let cache = Cache { all: All::new(), version: None, checked: None, addresses: HashMap::new() };
-        Arc::new(Self { store, holding, cache: Mutex::new(cache), behind: Mutex::default() })
+        Arc::new(Self { store, holding, cache: Mutex::new(cache), behind: Mutex::default(), reading: Mutex::default() })
     }
 
     pub fn everyone() -> Arc<Self> {
@@ -142,6 +168,17 @@ impl Gate {
     /// The device that is really asking.
     pub fn behind(&self, connection: SocketAddr) -> Option<Ipv4Addr> {
         self.behind.lock().unwrap().get(&connection).copied()
+    }
+
+    /// This device opened the page that asks.
+    pub fn opened(&self, ip: Ipv4Addr) {
+        if let Some(key) = self.key(ip) {
+            self.reading.lock().unwrap().insert(key);
+        }
+    }
+
+    pub fn can_answer(&self, key: &str) -> bool {
+        self.reading.lock().unwrap().contains(key)
     }
 
     pub fn key(&self, ip: Ipv4Addr) -> Option<String> {
@@ -281,6 +318,23 @@ mod tests {
 
     const PHONE: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 20);
     const TV: Ipv4Addr = Ipv4Addr::new(192, 168, 137, 21);
+
+    #[test]
+    fn says_what_changed() {
+        let mut d = Device { host: "Unknown".into(), ..Default::default() };
+        assert_eq!(d.label("02000000aa01"), "device-aa01");
+        let say = |before, d: &Device| news(&d.label("02000000aa01"), before, d).unwrap_or_default();
+        assert!(say(None, &d).contains("device-aa01 joined, and has not chosen"));
+        assert_eq!(say(Some(None), &d), "");
+        (d.user, d.choice) = ("Ann".into(), Some(Choice::Show));
+        assert!(say(Some(None), &d).starts_with("✓ Ann's device agreed."));
+        assert!(say(None, &d).contains("as agreed before"));
+        d.host = "Pixel".into();
+        d.by_owner = true;
+        assert!(say(Some(None), &d).starts_with("✓ You allowed Pixel (Ann)."));
+        d.choice = Some(Choice::Private);
+        assert!(say(Some(Some(Choice::Show)), &d).contains("chose not to be shown"));
+    }
 
     #[test]
     fn nothing_without_a_choice() {

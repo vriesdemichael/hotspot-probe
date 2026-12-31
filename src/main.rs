@@ -673,6 +673,8 @@ fn measure(
     // When each was first seen, and whether the question was put here already.
     let mut asked: HashMap<String, (Instant, bool)> = HashMap::new();
     let mut waiting: Vec<String> = Vec::new();
+    // What each device that is here chose, as last said here.
+    let mut said: HashMap<String, Option<devices::Choice>> = HashMap::new();
     let mut trouble = false;
     while !INTERRUPTED.load(Relaxed) {
         match keys.try_recv() {
@@ -680,11 +682,9 @@ fn measure(
                 // Only those that were named here, not one that joined a moment ago.
                 let named: Vec<_> = asked.iter().filter(|(_, (_, done))| *done).map(|(key, _)| key.clone()).collect();
                 if named.is_empty() {
-                    println!("  There is no question about a device to answer yet.");
+                    println!("  No device is waiting for your answer.");
                 } else if let Err(e) = gate.allow(&named) {
                     println!("  ! Could not save that: {e}");
-                } else {
-                    println!("  Allowed. What it connects to is shown from now on.");
                 }
             }
             Ok(line) if line.trim().is_empty() => break,
@@ -693,7 +693,8 @@ fn measure(
         }
         if asks && noted.elapsed() > Duration::from_secs(1) {
             noted = Instant::now();
-            let outcome = gate.present(&here(hotspot, ip, prefix)).and_then(|w| {
+            let present = here(hotspot, ip, prefix);
+            let outcome = gate.present(&present).and_then(|w| {
                 waiting = w;
                 let Some(l) = &mut log else {
                     meters.collect(|_| None);
@@ -714,14 +715,23 @@ fn measure(
                 println!("  ! Could not save to the log: {e}");
             }
             let all = gate.all();
-            asked.retain(|key, _| waiting.contains(key));
-            for key in &waiting {
+            said.retain(|key, _| present.iter().any(|(k, ..)| k == key));
+            for (key, ..) in &present {
+                let Some(d) = all.get(key) else { continue };
+                if let Some(news) = devices::news(&d.label(key), said.insert(key.clone(), d.choice), d) {
+                    println!("  {}", clean(&news));
+                }
+            }
+            // One that opened the page can answer for itself.
+            asked.retain(|key, _| waiting.contains(key) && !gate.can_answer(key));
+            for key in waiting.iter().filter(|key| !gate.can_answer(key)) {
                 let (since, done) = asked.entry(key.clone()).or_insert((Instant::now(), false));
                 // First give someone the time to read the page on it.
                 if since.elapsed() > Duration::from_secs(30) && !std::mem::replace(done, true) {
                     let name = clean(&all.get(key).map(|d| d.label(key)).unwrap_or_default());
-                    println!("  ? {name} is here but has not chosen yet. Is it yours, and can it not show a page?");
-                    println!("    Then type y and press Enter to allow it.");
+                    println!("  ? {name} has not opened the page yet. On a phone or computer, open it there:");
+                    println!("    {}", server.welcome_url());
+                    println!("    If it is yours and has no browser, such as a smart plug: type y and press Enter to allow it.");
                 }
             }
         }
@@ -801,7 +811,9 @@ fn measure(
             *listened = Some(Listened { packets_from_devices: l.passing(), names: screen.known.len() });
         }
         if joined.is_none() && hotspot.client_count() > 0 {
-            println!("  A device joined.");
+            if !asks {
+                println!("  A device joined.");
+            }
             joined = Some(Instant::now());
         }
         if !share && !hinted && !server.visited() && joined.is_some_and(|t| t.elapsed() > Duration::from_secs(45)) {

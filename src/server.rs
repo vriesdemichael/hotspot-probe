@@ -250,13 +250,16 @@ impl Shared {
         input: &mut impl Read,
         out: &mut TcpStream,
     ) -> io::Result<()> {
-        if method == "GET" && rest.is_empty() {
+        if method == "GET" && matches!(rest, "" | "/done") {
+            w.gate.opened(device);
             let known = w.gate.device(device).map(|(_, d)| d).unwrap_or_default();
             let state = serde_json::json!({
                 "choice": known.choice,
                 "user": known.user,
                 "holds": w.gate.holding,
+                "done": rest == "/done" && known.choice.is_some(),
                 "days": w.days,
+                "page": format!("/{WELCOME}"),
                 "post": format!("/{WELCOME}/{}", w.secret),
                 "certificate": self.certificate.as_ref().map(|_| format!("{}certificate", self.prefix)),
             });
@@ -427,6 +430,7 @@ mod tests {
             request(&s, format!("{head}\r\n\r\n{body}").as_bytes())
         };
         let page = get("/welcome");
+        assert!(gate.can_answer("02000000aa01") && get("/welcome/done").contains("\"done\":false"));
         assert!(page.contains("\"choice\":null") && page.contains("/tok/certificate") && !page.contains("__STATE__"), "{page}");
         assert!(get("/tok/certificate").starts_with("HTTP/1.1 302"));
         assert!(post("/welcome/guess", r#"{"choice":"show"}"#).starts_with("HTTP/1.1 404") && gate.holds(Ipv4Addr::LOCALHOST));
@@ -434,6 +438,7 @@ mod tests {
 
         let answer = post("/welcome/only-the-page", r#"{"choice":"show","user":"</script><b>"}"#);
         assert!(answer.starts_with("HTTP/1.1 204") && gate.shows(Ipv4Addr::LOCALHOST), "{answer}");
+        assert!(get("/welcome/done").contains("\"done\":true") && get("/welcome").contains("\"done\":false"));
         assert!(get("/tok/certificate").starts_with("HTTP/1.1 200") && !get("/welcome").contains("</script><b>"));
         assert_eq!(off.load(Relaxed), 0);
         post("/welcome/only-the-page", r#"{"choice":"private"}"#);
