@@ -44,7 +44,7 @@ Add one of these to `share` or `test`. All three show the device, the site and t
 | Setting on the device | none | none | proxy, in its Wi-Fi settings |
 | Extra driver | WinDivert, only while it runs | WinDivert, only while it runs | none |
 | How | gets a copy of every packet | all traffic goes through this program | devices send it their traffic |
-| Shows | every site and port, pings, failed connections | every site and port, failed connections | only apps that respect the proxy setting |
+| Shows | every site and port, pings, failed connections and lookups | every site and port, failed connections and lookups | only apps that respect the proxy setting |
 | Full addresses with `--urls` | no | yes | yes |
 
 With `--redirect` a device has no internet until its user chooses, and most phones and laptops open the page for

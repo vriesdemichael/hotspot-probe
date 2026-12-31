@@ -246,7 +246,8 @@ pub fn text(all: &[DeviceView]) -> String {
             let _ = writeln!(out, "  {}: {connections}{failed}, {}", g.name, bytes(g.sent + g.received));
             for s in &g.sites {
                 let ports = s.ports.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
-                let _ = writeln!(out, "    {}:{ports}  {}x  ({})", s.name, s.connections, s.how.join("; "));
+                let ports = if ports.is_empty() { ports } else { format!(":{ports}") };
+                let _ = writeln!(out, "    {}{ports}  {}x  ({})", s.name, s.connections, s.how.join("; "));
                 for p in &s.pages {
                     let _ = writeln!(out, "      {p}");
                 }

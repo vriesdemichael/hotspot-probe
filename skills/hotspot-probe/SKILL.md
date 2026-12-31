@@ -36,11 +36,13 @@ What the words after a connection mean:
 |---|---|
 | `secure`, `secure, QUIC`, `not secure` | it got through to the site |
 | `could not connect`, `no answer` | the site did not answer: gone, blocked, or down |
+| `could not find this name` | the device looked it up, but it does not exist or has no address, so it never connected |
 | `refused` | the site, or something in between, said no. With "certificate" in it: the device did |
 | `no name sent` | only the address is known |
 | `sent to …`, `answered here`, `passed on` | a divert rule was involved |
 
-A device that looks up a name that does not exist never connects, so it does not appear in the log.
+`could not find this name` is common for a company's internal names, which only its own network or VPN knows. Apps
+that use encrypted lookups, or that wait for their VPN, do not show up this way.
 
 `mask.icloud.com` is iCloud Private Relay on an Apple device: sites opened in Safari are hidden behind it. The user can
 turn off "Limit IP Address Tracking" for this network on the device, under Settings > Wi-Fi > (i).

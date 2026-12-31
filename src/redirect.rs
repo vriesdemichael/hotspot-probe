@@ -521,7 +521,7 @@ impl Divert {
     ) -> Res<Self> {
         let filters = filters(listener, prefix, &crate::sys::networks());
         let mut me = Self::new(*listener.ip(), prefix)?;
-        let (api, names) = (me.api, me.names.clone());
+        let (api, names, events) = (me.api, me.names.clone(), watch.events.clone());
         // One at a time: WinDivert 2.2.2 can crash Windows if opened twice while still loading.
         let network = me.open(&filters.network, LAYER_NETWORK, 0)?;
         let forward = me.open(&filters.forward, LAYER_FORWARD, 0)?;
@@ -563,13 +563,7 @@ impl Divert {
                 }
             });
         }));
-        me.threads.push(std::thread::spawn(move || {
-            receive(api, lookups, |packets, _| {
-                for p in split(packets) {
-                    names.lock().unwrap().packet(p);
-                }
-            });
-        }));
+        me.threads.push(std::thread::spawn(move || receive(api, lookups, |packets, _| report(&names, packets, &events))));
         Ok(me)
     }
 

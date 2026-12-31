@@ -246,8 +246,14 @@ fn http(stream: &[u8]) -> Found {
     Found::More
 }
 
-/// The name that was asked for and the addresses in a DNS answer.
-fn dns_answer(p: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
+struct Answer {
+    name: String,
+    ips: Vec<Ipv4Addr>,
+    /// There is no such name, or it has no address.
+    missing: bool,
+}
+
+fn dns_answer(p: &[u8]) -> Option<Answer> {
     let mut r = Reader::new(p);
     r.take(2)?;
     let (flags, questions, answers) = (r.u16()?, r.u16()?, r.u16()?);
@@ -266,7 +272,7 @@ fn dns_answer(p: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
             _ => return None,
         }
     }
-    r.take(4)?;
+    let (kind, _) = (r.u16()?, r.take(2)?);
     let mut found = Vec::new();
     for _ in 0..answers {
         // Skip the record's own name: labels, or a two-byte reference to an earlier one.
@@ -287,7 +293,13 @@ fn dns_answer(p: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
             found.push(ip.into());
         }
     }
-    Some((clean(&name)?, found))
+    // Only a question for an IPv4 address says something: many sites have no IPv6 address.
+    let missing = match flags & 0xf {
+        0 => kind == 1 && found.is_empty(),
+        3 => true,
+        _ => false,
+    };
+    Some(Answer { name: clean(&name)?, ips: found, missing })
 }
 
 // ── Following connections ─────────────────────────────────────────────────────────────────
@@ -308,6 +320,8 @@ pub struct Names {
     flows: HashMap<Connection, (State, Instant)>,
     /// What each device was told about an address.
     dns: HashMap<(Ipv4Addr, Ipv4Addr), String>,
+    /// Names that a device could not find, and when that was last reported.
+    missing: HashMap<(Ipv4Addr, String), Instant>,
     /// Packets from devices to somewhere beyond this PC.
     pub passing: u64,
 }
@@ -315,10 +329,11 @@ pub struct Names {
 impl Names {
     /// `own` is this PC's address on the hotspot.
     pub fn new(own: Ipv4Addr, prefix: u8) -> Self {
-        Self { own, prefix, flows: HashMap::new(), dns: HashMap::new(), passing: 0 }
+        Self { own, prefix, flows: HashMap::new(), dns: HashMap::new(), missing: HashMap::new(), passing: 0 }
     }
 
-    /// Looks at an IPv4 packet. Returns something the first time a connection's name is known.
+    /// Looks at an IPv4 packet. Returns something the first time a connection's name is known, and when
+    /// a name that a device looks up does not exist.
     pub fn packet(&mut self, p: &[u8]) -> Option<Seen> {
         let header = (*p.first()? & 0x0f) as usize * 4;
         // Later parts of a split packet have no ports.
@@ -333,12 +348,14 @@ impl Names {
         let (protocol, segment) = (p[9], &p[header..]);
 
         if protocol == 17 && from.port() == 53 && self.is_device(*to.ip()) {
-            if let Some((name, ips)) = dns_answer(&segment[8..]) {
-                if self.dns.len() > 8192 {
-                    self.dns.clear();
-                }
-                self.dns.extend(ips.into_iter().map(|ip| ((*to.ip(), ip), name.clone())));
+            let Answer { name, ips, missing } = dns_answer(&segment[8..])?;
+            if missing {
+                return self.not_found(*to.ip(), name);
             }
+            if self.dns.len() > 8192 {
+                self.dns.clear();
+            }
+            self.dns.extend(ips.into_iter().map(|ip| ((*to.ip(), ip), name.clone())));
             return None;
         }
         const RST: u8 = 4;
@@ -365,6 +382,20 @@ impl Names {
             }
             _ => None,
         }
+    }
+
+    fn not_found(&mut self, device: Ipv4Addr, name: String) -> Option<Seen> {
+        // Questions that devices ask about the network itself.
+        if name.ends_with(".arpa") || name.starts_with('_') {
+            return None;
+        }
+        if self.missing.len() > 1024 {
+            self.missing.clear();
+        }
+        // Devices ask the same thing several times in a row.
+        let before = self.missing.insert((device, name.clone()), Instant::now());
+        let again = before.is_some_and(|t| t.elapsed() < Duration::from_secs(10));
+        (!again).then(|| Seen { device, name, port: 0, how: "could not find this name".into() })
     }
 
     /// Connections that got nowhere. Call this about once a second.
@@ -609,6 +640,28 @@ mod tests {
         // A name that hides the real one.
         let hidden = tcp("192.168.137.20:40002", SITE, 1, 0x18, &record(&hello(HIDDEN)));
         assert_eq!(n.packet(&hidden), seen("chat.example", 443, "secure, name hidden, known from its lookup"));
+    }
+
+    #[test]
+    fn names_that_do_not_exist() {
+        let mut n = names();
+        let answer = |flags: u8, kind: u8, name: &str| {
+            let mut p = vec![0, 1, 0x81, 0x80 | flags, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                p.push(label.len() as u8);
+                p.extend_from_slice(label.as_bytes());
+            }
+            p.extend_from_slice(&[0, 0, kind, 0, 1]);
+            udp("192.168.137.1:53", PHONE, &p)
+        };
+        let missing = |name| seen(name, 0, "could not find this name");
+        assert_eq!(n.packet(&answer(3, 1, "app.corp.example")), missing("app.corp.example"));
+        assert_eq!(n.packet(&answer(3, 28, "app.corp.example")), None, "said already");
+        assert_eq!(n.packet(&answer(3, 65, "other.corp.example")), missing("other.corp.example"));
+        assert_eq!(n.packet(&answer(0, 1, "empty.example")), missing("empty.example"));
+        assert_eq!(n.packet(&answer(0, 28, "no-ipv6.example")), None);
+        assert_eq!(n.packet(&answer(2, 1, "trouble.example")), None, "that says nothing about the name");
+        assert_eq!(n.packet(&answer(3, 12, "lb._dns-sd._udp.0.137.168.192.in-addr.arpa")), None);
     }
 
     #[test]
