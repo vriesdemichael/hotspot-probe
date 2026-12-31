@@ -293,12 +293,9 @@ fn dns_answer(p: &[u8]) -> Option<Answer> {
             found.push(ip.into());
         }
     }
-    // Only a question for an IPv4 address says something: many sites have no IPv6 address.
-    let missing = match flags & 0xf {
-        0 => kind == 1 && found.is_empty(),
-        3 => true,
-        _ => false,
-    };
+    // Only a question for an IPv4 address says something. Many sites have nothing else, and some
+    // servers then say that the whole name does not exist.
+    let missing = kind == 1 && found.is_empty() && matches!(flags & 0xf, 0 | 3);
     Some(Answer { name: clean(&name)?, ips: found, missing })
 }
 
@@ -657,7 +654,8 @@ mod tests {
         let missing = |name| seen(name, 0, "could not find this name");
         assert_eq!(n.packet(&answer(3, 1, "app.corp.example")), missing("app.corp.example"));
         assert_eq!(n.packet(&answer(3, 28, "app.corp.example")), None, "said already");
-        assert_eq!(n.packet(&answer(3, 65, "other.corp.example")), missing("other.corp.example"));
+        assert_eq!(n.packet(&answer(3, 65, "other.corp.example")), None, "it can still have an address");
+        assert_eq!(n.packet(&answer(3, 1, "other.corp.example")), missing("other.corp.example"));
         assert_eq!(n.packet(&answer(0, 1, "empty.example")), missing("empty.example"));
         assert_eq!(n.packet(&answer(0, 28, "no-ipv6.example")), None);
         assert_eq!(n.packet(&answer(2, 1, "trouble.example")), None, "that says nothing about the name");
