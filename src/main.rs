@@ -366,7 +366,8 @@ fn forget() -> Res<()> {
     Ok(())
 }
 
-/// The same name and password every time, so devices and their proxy settings keep working.
+/// The same name and password every time, also for tests. Devices rejoin by themselves and keep what
+/// was set for this network, such as a proxy or an iPhone's privacy settings.
 fn network() -> Res<Credentials> {
     let store = Store::new()?;
     if let Some((ssid, passphrase)) = store.load(NETWORK) {
@@ -423,12 +424,7 @@ fn run(o: Options) -> Res<()> {
         None
     };
 
-    // The same name and password for every round, so the phone rejoins by itself.
-    let creds = if o.share {
-        network()?
-    } else {
-        Credentials { ssid: format!("probe-{}", &random_hex()[..4]), passphrase: random_hex()[..16].into() }
-    };
+    let creds = network()?;
     let token = random_hex();
     let mut runs: Vec<Run> = Vec::new();
     let mut failed = Vec::new();

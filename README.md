@@ -154,7 +154,7 @@ done, remove the certificate from the device and run `hotspot-probe forget`.
 If phone to PC is slow, the radio or its driver is the limit. If only phone to internet is
 slow, Windows' connection sharing is the likely limit, and software can replace that.
 
-It uses a temporary network name and password and leaves your saved hotspot settings alone.
+It uses the same network name and password as `share` and leaves Windows' own hotspot settings alone.
 The internet test uses Cloudflare's public speed test; `--no-internet` skips it. Results go to
 `hotspot-probe-report.json` in the current folder, without network names, passwords or addresses.
 
