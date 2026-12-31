@@ -28,7 +28,8 @@ use windows::Win32::UI::Shell::IsUserAnAdmin;
 use windows::core::{BOOL, HSTRING, PCSTR};
 
 use crate::hotspot::Res;
-use crate::names::{Event, Names};
+use crate::divert::is_stand_in;
+use crate::names::{Connection, Event, Names};
 use crate::proxy::Watch;
 use crate::udp::{self, UdpRelay};
 
@@ -285,6 +286,8 @@ struct Filters {
     forward: String,
     /// Windows' answers to devices that look up a name.
     lookups: String,
+    /// What devices ask Windows.
+    questions: String,
 }
 
 /// What to get copies of, for the network and the forwarding layer: all that devices send, and of
@@ -317,7 +320,8 @@ fn filters(listener: SocketAddrV4, prefix: u8, nearby: &[(IpAddr, u8)]) -> Filte
         ("172.16.0.0", "172.31.255.255"),
         ("192.0.0.0", "192.0.0.255"),
         ("192.168.0.0", "192.168.255.255"),
-        ("198.18.0.0", "198.19.255.255"),
+        // 198.18.x.x is ours: it stands for names that are sent elsewhere.
+        ("198.19.0.0", "198.19.255.255"),
         ("224.0.0.0", "255.255.255.255"),
     ]
     .map(|(a, b)| (a.parse::<Ipv4Addr>().unwrap(), b.parse::<Ipv4Addr>().unwrap()));
@@ -342,6 +346,7 @@ fn filters(listener: SocketAddrV4, prefix: u8, nearby: &[(IpAddr, u8)]) -> Filte
             listener.port()
         ),
         forward: format!("ip and (tcp or udp) and {to_web}"),
+        questions: format!("inbound and ip and udp.DstPort == 53 and ip.DstAddr == {} and {from_device}", listener.ip()),
         lookups: format!("outbound and ip and udp.SrcPort == 53 and ip.DstAddr >= {first} and ip.DstAddr <= {last}"),
     }
 }
@@ -451,6 +456,11 @@ impl Divert {
         self.names.lock().unwrap().passing
     }
 
+    /// What a connection was called, once that is known.
+    pub fn known(&self, id: &Connection) -> Option<String> {
+        self.names.lock().unwrap().known(id)
+    }
+
     /// Reports what devices connect to, and leaves their traffic alone. `ip` is this PC's address
     /// on the hotspot.
     pub fn listen(ip: Ipv4Addr, prefix: u8, events: Sender<Event>) -> Res<Self> {
@@ -497,6 +507,7 @@ impl Divert {
         let network = me.open(&filters.network, LAYER_NETWORK, 0)?;
         let forward = me.open(&filters.forward, LAYER_FORWARD, 0)?;
         let lookups = me.open(&filters.lookups, LAYER_NETWORK, SNIFF)?;
+        let questions = me.open(&filters.questions, LAYER_NETWORK, 0)?;
 
         for (from, forwarding) in [(network, false), (forward, true)] {
             let counts = counts.clone();
@@ -506,7 +517,8 @@ impl Divert {
                 nat: nat.clone(),
                 counts: counts.clone(),
                 forwarded_from: forwarding.then_some(if_index),
-                udp: UdpRelay::new(to_device(api, network, counts.clone()), counts.clone()),
+                udp: UdpRelay::new(to_device(api, network, counts.clone()), counts.clone(), watch.meters.clone()),
+                to_device: to_device(api, network, counts.clone()),
                 names: names.clone(),
                 watch: watch.clone(),
             };
@@ -517,6 +529,17 @@ impl Divert {
                 });
             }));
         }
+        let (to_device, counts) = (to_device(api, network, counts.clone()), counts.clone());
+        me.threads.push(std::thread::spawn(move || {
+            receive(api, questions, |packets, addresses| {
+                for (p, address) in split(packets).zip(addresses.iter()) {
+                    match crate::dns::reply(p, |name| watch.address(source(p), name)) {
+                        Some(mut answer) => to_device(&mut answer),
+                        None => send(api, questions, p, std::slice::from_ref(address), &counts),
+                    }
+                }
+            });
+        }));
         me.threads.push(std::thread::spawn(move || {
             receive(api, lookups, |packets, _| {
                 for p in split(packets) {
@@ -646,6 +669,11 @@ fn send(api: Api, to: Handle, packets: &[u8], addresses: &[Address], counts: &Co
     }
 }
 
+/// The device that sent an IPv4 packet.
+fn source(packet: &[u8]) -> Ipv4Addr {
+    Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15])
+}
+
 fn packet_len(bytes: &[u8]) -> Option<usize> {
     let n = u16::from_be_bytes([*bytes.get(2)?, *bytes.get(3)?]) as usize;
     (n >= 20 && n <= bytes.len()).then_some(n)
@@ -660,6 +688,7 @@ struct Route {
     /// Set for forwarded packets: the hotspot adapter's index.
     forwarded_from: Option<u32>,
     udp: UdpRelay,
+    to_device: udp::Inject,
     names: Arc<Mutex<Names>>,
     watch: Watch,
 }
@@ -673,8 +702,7 @@ impl Route {
 
     /// QUIC from a device that wants its web addresses shown. Browsers then use TCP.
     fn hold_back(&self, packet: &[u8]) -> bool {
-        let device = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
-        self.watch.intercept.as_ref().is_some_and(|i| udp::destination_port(packet) == Some(443) && i.wants(device))
+        udp::destination_port(packet) == Some(443) && self.watch.decrypts(source(packet))
     }
 
     /// Rewrites a batch in place and moves the packets worth sending to the front.
@@ -689,6 +717,18 @@ impl Route {
             // Before anything is rewritten. Packets from our own listener are not a device's.
             let seen = self.names.lock().unwrap().packet(packet);
             if packet[9] == udp::PROTOCOL {
+                let site = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+                // Browsers use TCP when this gets no answer, and that can be sent elsewhere.
+                if self.watch.gate.holds(source(packet)) || is_stand_in(site) {
+                    at += len;
+                    continue;
+                }
+                // A device that does not ask Windows, but a server on the internet.
+                if let Some(mut answer) = crate::dns::reply(packet, |name| self.watch.address(source(packet), name)) {
+                    (self.to_device)(&mut answer);
+                    at += len;
+                    continue;
+                }
                 if self.hold_back(packet) {
                     counts.quic_held_back.fetch_add(1, Relaxed);
                     at += len;
@@ -907,9 +947,14 @@ mod tests {
             }
         };
         assert!(matches(&f.network, 0, packet(PHONE, SITE, 2)));
+        assert!(matches(&f.network, 0, packet(PHONE, "198.18.0.1:443", 2)), "a name that is sent elsewhere");
         assert!(matches(&f.network, OUTBOUND, packet(LISTENER, PHONE, 0x12)));
         assert!(matches(&f.forward, LAYER_FORWARD, packet(PHONE, SITE, 2)));
         let udp = |from: &str, to: &str| udp::test_packet(a(from), a(to), b"data");
+        assert!(matches(&f.questions, 0, udp(PHONE, "192.168.137.1:53")));
+        assert!(!matches(&f.questions, 0, udp(PHONE, "192.168.137.1:54")));
+        assert!(!matches(&f.questions, OUTBOUND, udp("192.168.137.1:53", PHONE)));
+        assert!(!matches(&f.questions, 0, udp("192.168.0.9:5000", "192.168.137.1:53")));
         // All UDP to the internet is caught, but not to local addresses, and not the PC's own.
         for to in [SITE, "151.101.1.91:3478"] {
             assert!(matches(&f.forward, LAYER_FORWARD, udp(PHONE, to)));
@@ -934,7 +979,7 @@ mod tests {
         assert!(!matches(&f.network, OUTBOUND, packet("192.168.137.1:6000", PHONE, 0x12)));
         assert!(!matches(&f.network, 0, packet(SITE, "192.168.0.5:50000", 0x12)));
         for local in ["192.168.137.1:6000", "192.168.0.1:80", "10.0.0.1:80", "100.100.100.100:80", "172.21.0.1:80",
-            "145.1.2.200:80", "145.9.0.1:80", "198.18.0.1:80", "192.0.0.1:80"] {
+            "145.1.2.200:80", "145.9.0.1:80", "198.19.0.1:80", "192.0.0.1:80"] {
             assert!(!matches(&f.network, 0, packet(PHONE, local, 2)), "{local}");
             assert!(!matches(&f.forward, LAYER_FORWARD, packet(PHONE, local, 2)), "{local}");
         }
@@ -948,9 +993,10 @@ mod tests {
             nat: Arc::default(),
             counts: counts.clone(),
             forwarded_from: Some(14),
-            udp: UdpRelay::new(Arc::new(|_| {}), counts.clone()),
+            udp: UdpRelay::new(Arc::new(|_| {}), counts.clone(), Arc::default()),
+            to_device: Arc::new(|_| {}),
             names: Arc::new(Mutex::new(Names::new(*a(LISTENER).ip(), 24))),
-            watch: Watch { events, intercept: None },
+            watch: Watch::new(events, None),
         };
         let stray = packet(LISTENER, "192.168.137.9:9", 0x10);
         let site = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -982,7 +1028,7 @@ mod tests {
         let (events, _shown) = std::sync::mpsc::channel();
         let intercept = Intercept::start(authority, Ipv4Addr::LOCALHOST, "x", false, events.clone()).unwrap();
         intercept.add(*a(PHONE).ip());
-        route.watch = Watch { events, intercept: Some(intercept) };
+        route.watch = Watch::new(events, Some(intercept));
         let mut send = |from: &str, to: &str| {
             assert_eq!(route.handle_batch(&mut udp(from, to), &mut [Address::EMPTY]), (0, 0));
             (counts.quic_held_back.load(Relaxed), counts.udp_from_devices.load(Relaxed))

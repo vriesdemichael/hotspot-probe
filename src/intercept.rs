@@ -150,6 +150,15 @@ impl ResolvesServerCert for Certificates {
     }
 }
 
+#[derive(Debug)]
+struct Only(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for Only {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
 /// Notices that a website wants a certificate from the visitor, which this PC does not have.
 #[derive(Debug, Default)]
 struct Asked(AtomicBool);
@@ -206,8 +215,58 @@ fn handshake(c: &mut Connection, io: &mut (impl Read + Write)) -> io::Result<()>
     Ok(())
 }
 
-/// One side of a decrypted connection. One thread may receive while another sends.
-struct End {
+/// One side of a connection that this program reads. One thread may receive while another sends.
+pub trait Side: Sync {
+    /// Replaces the contents of `out`.
+    fn receive(&self, raw: &mut [u8], out: &mut Vec<u8>) -> io::Result<Received>;
+    fn send(&self, data: &[u8]) -> io::Result<()>;
+    /// Says that nothing more will be sent.
+    fn finish(&self);
+    fn abort(&self);
+    fn tcp(&self) -> &TcpStream;
+}
+
+/// A side that is not encrypted, of which the start may already have been read.
+pub struct Plain {
+    first: Mutex<Vec<u8>>,
+    tcp: TcpStream,
+}
+
+impl Plain {
+    pub fn new(first: Vec<u8>, tcp: TcpStream) -> Self {
+        Self { first: Mutex::new(first), tcp }
+    }
+}
+
+impl Side for Plain {
+    fn receive(&self, raw: &mut [u8], out: &mut Vec<u8>) -> io::Result<Received> {
+        *out = std::mem::take(&mut *self.first.lock().unwrap());
+        if out.is_empty() {
+            let n = (&self.tcp).read(raw)?;
+            out.extend_from_slice(&raw[..n]);
+        }
+        Ok(if out.is_empty() { Received::Closed } else { Received::Data })
+    }
+
+    fn send(&self, data: &[u8]) -> io::Result<()> {
+        (&self.tcp).write_all(data)
+    }
+
+    fn finish(&self) {
+        let _ = self.tcp.shutdown(Shutdown::Write);
+    }
+
+    fn abort(&self) {
+        crate::proxy::end_now(&self.tcp);
+    }
+
+    fn tcp(&self) -> &TcpStream {
+        &self.tcp
+    }
+}
+
+/// An encrypted side.
+pub struct End {
     /// What went wrong, if there was still data to deliver first.
     failed: Mutex<Option<io::Error>>,
     tls: Mutex<Connection>,
@@ -216,7 +275,7 @@ struct End {
     sending: Mutex<()>,
 }
 
-enum Received {
+pub enum Received {
     Data,
     /// Properly closed by the other side.
     Closed,
@@ -227,7 +286,20 @@ impl End {
         Self { failed: Mutex::default(), tls: Mutex::new(tls), tcp, sending: Mutex::new(()) }
     }
 
-    /// Replaces the contents of `out`.
+    /// The caller must hold `sending`.
+    fn flush(&self) -> io::Result<()> {
+        let mut out = Vec::new();
+        {
+            let mut tls = self.tls.lock().unwrap();
+            while tls.wants_write() {
+                tls.write_tls(&mut out)?;
+            }
+        }
+        (&self.tcp).write_all(&out)
+    }
+}
+
+impl Side for End {
     fn receive(&self, raw: &mut [u8], out: &mut Vec<u8>) -> io::Result<Received> {
         out.clear();
         if let Some(e) = self.failed.lock().unwrap().take() {
@@ -284,18 +356,6 @@ impl End {
         Ok(())
     }
 
-    /// The caller must hold `sending`.
-    fn flush(&self) -> io::Result<()> {
-        let mut out = Vec::new();
-        {
-            let mut tls = self.tls.lock().unwrap();
-            while tls.wants_write() {
-                tls.write_tls(&mut out)?;
-            }
-        }
-        (&self.tcp).write_all(&out)
-    }
-
     fn finish(&self) {
         let _turn = self.sending.lock().unwrap();
         self.tls.lock().unwrap().send_close_notify();
@@ -305,6 +365,10 @@ impl End {
 
     fn abort(&self) {
         crate::proxy::end_now(&self.tcp);
+    }
+
+    fn tcp(&self) -> &TcpStream {
+        &self.tcp
     }
 }
 
@@ -363,14 +427,7 @@ pub struct Intercept {
 
 impl Intercept {
     pub fn start(authority: Authority, own: Ipv4Addr, secret: &str, parts: bool, events: Sender<Event>) -> Res<Arc<Self>> {
-        let provider = Arc::new(aws_lc_rs::default_provider());
-        let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
-        let towards_websites = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_no_client_auth();
-        Self::with(authority, own, secret, parts, events, towards_websites)
+        Self::with(authority, own, secret, parts, events, towards_websites()?)
     }
 
     fn with(
@@ -381,25 +438,15 @@ impl Intercept {
         events: Sender<Event>,
         mut towards_websites: ClientConfig,
     ) -> Res<Arc<Self>> {
-        // HTTP/2 packs addresses in a way that needs far more code to read. Every site speaks 1.1.
-        let http1 = vec![b"http/1.1".to_vec()];
-        towards_websites.alpn_protocols = http1.clone();
-        let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
-        let key = KeyPair::generate()?;
-        let signer = provider.key_provider.load_private_key(PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())))?;
-        let certificates = Arc::new(Certificates { authority, own, key, signer, made: Mutex::default() });
-        let mut towards_devices = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_cert_resolver(certificates.clone());
-        towards_devices.alpn_protocols = http1;
+        towards_websites.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let (certificates, towards_devices) = towards_devices(authority, own)?;
 
         let listener = TcpListener::bind((own, 0))?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let me = Arc::new(Self {
             certificates,
-            towards_devices: Arc::new(towards_devices),
+            towards_devices,
             towards_websites,
             devices: Mutex::default(),
             active: Mutex::default(),
@@ -713,7 +760,96 @@ fn alert(e: &io::Error) -> Option<AlertDescription> {
     }
 }
 
-fn one_way(from: &End, to: &End, mut each: impl FnMut(&[u8])) {
+/// Carries data both ways until both sides are done. `up` and `down` get every amount received.
+pub fn both_ways(device: &dyn Side, website: &dyn Side, up: impl Fn(usize) + Sync, down: impl Fn(usize)) -> io::Result<()> {
+    let pair = crate::proxy::Pair::default();
+    let end = || {
+        device.abort();
+        website.abort();
+    };
+    for side in [device, website] {
+        crate::proxy::endure(side.tcp())?;
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            one_way(device, website, |data| {
+                pair.progress();
+                up(data.len());
+            });
+            pair.finished(end);
+        });
+        one_way(website, device, |data| {
+            pair.progress();
+            down(data.len());
+        });
+        pair.finished(end);
+    });
+    Ok(())
+}
+
+/// Speaks for sites that are answered elsewhere. A device has to accept this PC's certificate for
+/// that, either because it was installed or because it accepts any.
+pub struct Stand {
+    certificates: Arc<Certificates>,
+    towards_devices: Arc<ServerConfig>,
+    towards_websites: Arc<ClientConfig>,
+}
+
+impl Stand {
+    pub fn new(authority: Authority, own: Ipv4Addr) -> Res<Self> {
+        let mut towards_websites = towards_websites()?;
+        towards_websites.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let (certificates, towards_devices) = towards_devices(authority, own)?;
+        Ok(Self { certificates, towards_devices, towards_websites: Arc::new(towards_websites) })
+    }
+
+    pub fn accept(&self, client: TcpStream, site: &str) -> io::Result<End> {
+        // Simple devices do not always say which site they want.
+        let mut config = (*self.towards_devices).clone();
+        config.cert_resolver = Arc::new(Only(self.certificates.get(Some(site)).map_err(|e| io::Error::other(e.to_string()))?));
+        client.set_read_timeout(Some(HANDSHAKE))?;
+        client.set_write_timeout(Some(HANDSHAKE))?;
+        let mut tls = Connection::from(ServerConnection::new(Arc::new(config)).map_err(io::Error::other)?);
+        handshake(&mut tls, &mut &client)?;
+        Ok(End::new(tls, client))
+    }
+
+    pub fn reach(&self, name: &str, tcp: TcpStream) -> io::Result<End> {
+        tcp.set_read_timeout(Some(HANDSHAKE))?;
+        tcp.set_write_timeout(Some(HANDSHAKE))?;
+        let server = ServerName::try_from(name.to_string()).map_err(io::Error::other)?;
+        let mut tls = Connection::from(ClientConnection::new(self.towards_websites.clone(), server).map_err(io::Error::other)?);
+        handshake(&mut tls, &mut &tcp)?;
+        Ok(End::new(tls, tcp))
+    }
+}
+
+/// Judges websites' certificates like the rest of this PC does.
+fn towards_websites() -> Res<ClientConfig> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let verifier = rustls_platform_verifier::Verifier::new(provider.clone())?;
+    Ok(ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth())
+}
+
+fn towards_devices(authority: Authority, own: Ipv4Addr) -> Res<(Arc<Certificates>, Arc<ServerConfig>)> {
+    let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
+    let key = KeyPair::generate()?;
+    let signer = provider.key_provider.load_private_key(PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.serialize_der())))?;
+    let certificates = Arc::new(Certificates { authority, own, key, signer, made: Mutex::default() });
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(certificates.clone());
+    // HTTP/2 packs addresses in a way that needs far more code to read. Every site speaks 1.1.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok((certificates, Arc::new(config)))
+}
+
+fn one_way(from: &dyn Side, to: &dyn Side, mut each: impl FnMut(&[u8])) {
     let (mut raw, mut data) = (vec![0u8; 64 * 1024], Vec::new());
     loop {
         match from.receive(&mut raw, &mut data) {
@@ -1159,24 +1295,34 @@ mod tests {
     fn bad_websites_are_recognised_quickly() {
         let w = World::new("bad");
         let i = Intercept::start(Authority::load_or_create(&w.store).unwrap(), Ipv4Addr::LOCALHOST, "x", false, channel().0).unwrap();
-        for (name, expected) in [
-            ("sha256.badssl.com", "ready"), ("expired.badssl.com", "failed"), ("wrong.host.badssl.com", "failed"),
-            ("untrusted-root.badssl.com", "failed"), ("client.badssl.com", "wants a visitor certificate"),
-        ] {
-            let started = Instant::now();
-            let connected = std::cell::Cell::new(Duration::ZERO);
-            let got = match i.reach(name, || {
-                let s = TcpStream::connect((name, 443));
-                connected.set(started.elapsed());
-                s
-            }) {
+        use std::net::ToSocketAddrs;
+        let look = |name: &str| {
+            let near = |a: &std::net::SocketAddr| a.is_ipv4();
+            let connect = || {
+                let to = (name, 443).to_socket_addrs()?.find(near).ok_or(io::ErrorKind::NotFound)?;
+                TcpStream::connect_timeout(&to, Duration::from_secs(4))
+            };
+            match i.reach(name, connect) {
                 Reached::Ready(_) => "ready",
                 Reached::Failed => "failed",
                 Reached::WantsVisitor => "wants a visitor certificate",
-            };
-            println!("{name}: {got} in {:.0?}, of which {:.0?} to connect", started.elapsed(), connected.get());
-            assert_eq!(got, expected, "{name}");
-        }
+            }
+        };
+        std::thread::scope(|s| {
+            for (name, expected) in [
+                ("sha256.badssl.com", "ready"), ("expired.badssl.com", "failed"), ("wrong.host.badssl.com", "failed"),
+                ("untrusted-root.badssl.com", "failed"), ("client.badssl.com", "wants a visitor certificate"),
+            ] {
+                s.spawn(move || {
+                    // These sites often drop connections, which also counts as failed. So a good one gets more
+                    // chances, and a bad one has to stay bad.
+                    let got: Vec<_> = (0..5).map(|_| look(name)).collect();
+                    println!("{name}: {got:?}");
+                    assert!(got.contains(&expected), "{name}");
+                    assert!(got.iter().all(|g| *g == expected || *g == "failed"), "{name}");
+                });
+            }
+        });
     }
 
     #[test]

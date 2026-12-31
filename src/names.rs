@@ -25,6 +25,16 @@ pub enum Event {
     Note(String),
 }
 
+impl Event {
+    pub fn device(&self) -> Option<Ipv4Addr> {
+        match self {
+            Event::Connection(s) => Some(s.device),
+            Event::Page { device, .. } => Some(*device),
+            Event::Note(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Seen {
     pub device: Ipv4Addr,
@@ -277,12 +287,14 @@ fn dns_answer(p: &[u8]) -> Option<(String, Vec<Ipv4Addr>)> {
 
 // ── Following connections ─────────────────────────────────────────────────────────────────
 
-type Connection = (u8, SocketAddrV4, SocketAddrV4);
+/// Protocol, device and site.
+pub type Connection = (u8, SocketAddrV4, SocketAddrV4);
 
 enum State {
     Tcp { first: u32, data: Chunks, opened: Instant, answered: bool },
     Quic { start: quic::Start, packets: u8 },
-    Done,
+    /// With the name it got.
+    Done(String),
 }
 
 pub struct Names {
@@ -332,7 +344,8 @@ impl Names {
             return trying.then(|| self.report(id, Found::Nothing, "refused")).flatten();
         }
         let elsewhere = !self.on_hotspot(*to.ip()) && !to.ip().is_multicast() && !to.ip().is_broadcast();
-        if !self.is_device(*from.ip()) || !elsewhere {
+        // Whoever takes care of a diverted connection also reports it.
+        if !self.is_device(*from.ip()) || !elsewhere || crate::divert::is_stand_in(*to.ip()) {
             return None;
         }
         self.passing += 1;
@@ -358,6 +371,14 @@ impl Names {
             .map(|(id, _)| *id)
             .collect();
         ids.into_iter().filter_map(|id| self.report(id, Found::Nothing, "could not connect")).collect()
+    }
+
+    /// What a connection was called, once that is known.
+    pub fn known(&self, id: &Connection) -> Option<String> {
+        match self.flows.get(id) {
+            Some((State::Done(name), _)) => Some(name.clone()),
+            _ => None,
+        }
     }
 
     fn on_hotspot(&self, ip: Ipv4Addr) -> bool {
@@ -449,7 +470,6 @@ impl Names {
     }
 
     fn report(&mut self, id: Connection, found: Found, how: &str) -> Option<Seen> {
-        self.track(id, State::Done);
         let (_, from, to) = id;
         let device = *from.ip();
         let looked_up = self.dns.get(&(device, *to.ip())).cloned();
@@ -460,6 +480,7 @@ impl Names {
             (_, Some(n)) => (n, "name known from its lookup"),
             (_, None) => (to.ip().to_string(), "no name sent"),
         };
+        self.track(id, State::Done(name.clone()));
         let how = [how, source].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
         Some(Seen { device, name, port: to.port(), how })
     }

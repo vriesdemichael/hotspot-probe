@@ -1,5 +1,6 @@
-//! Tiny HTTP server for the phone. Listens only on the hotspot's own address, and every
-//! path starts with a random token, so nothing else on the network can use it.
+//! Tiny HTTP server for the phone. Listens only on the hotspot's own address. Every path starts
+//! with a random token, so nothing else on the network can use it, except for the page that asks
+//! whether a device may be shown: that one is for everybody on the hotspot.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -8,10 +9,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+
+use crate::devices::{Choice, Gate};
 use crate::report::Measurement;
 
 const PAGE: &str = include_str!("page.html");
 const CERTIFICATE_PAGE: &str = include_str!("certificate.html");
+const WELCOME_PAGE: &str = include_str!("welcome.html");
+/// Where the page that asks for permission is.
+pub const WELCOME: &str = "welcome";
 const MAX_CONNECTIONS: usize = 32;
 const MAX_UPLOAD: u64 = 64 * 1024 * 1024;
 const MAX_RESULT: u64 = 16 * 1024;
@@ -26,6 +33,22 @@ pub struct Certificate {
     pub off: Box<dyn Fn(Ipv4Addr) + Send + Sync>,
 }
 
+/// For the page where a device chooses whether it may be shown.
+pub struct Welcome {
+    pub gate: Arc<Gate>,
+    /// How many days things are kept. 0 if they are not.
+    pub days: u64,
+    /// Only the page itself knows this, so other websites cannot choose for a device.
+    pub secret: String,
+}
+
+#[derive(Deserialize)]
+struct Chosen {
+    choice: Choice,
+    #[serde(default)]
+    user: String,
+}
+
 pub struct Server {
     pub addr: SocketAddr,
     shared: Arc<Shared>,
@@ -35,6 +58,8 @@ struct Shared {
     prefix: String,
     page: String,
     certificate: Option<(String, Certificate)>,
+    welcome: Option<Welcome>,
+    host: String,
     results: Sender<Measurement>,
     stop: AtomicBool,
     visited: AtomicBool,
@@ -49,6 +74,7 @@ impl Server {
         token: &str,
         internet: bool,
         certificate: Option<Certificate>,
+        welcome: Option<Welcome>,
         results: Sender<Measurement>,
     ) -> io::Result<Self> {
         let listener = TcpListener::bind((ip, 0))?;
@@ -61,6 +87,8 @@ impl Server {
                 let page = CERTIFICATE_PAGE.replace("__FINGERPRINT__", &c.fingerprint).replace("__CHECK__", &c.check_url);
                 (page, c)
             }),
+            welcome,
+            host: addr.to_string(),
             results,
             stop: AtomicBool::new(false),
             visited: AtomicBool::new(false),
@@ -93,6 +121,10 @@ impl Server {
         format!("http://{}{}", self.addr, self.shared.prefix)
     }
 
+    pub fn welcome_url(&self) -> String {
+        format!("http://{}/{WELCOME}", self.addr)
+    }
+
     pub fn certificate_url(&self) -> String {
         self.url() + "certificate"
     }
@@ -119,11 +151,34 @@ impl Shared {
         let mut input = BufReader::with_capacity(64 * 1024, stream);
 
         while !self.stop.load(Relaxed) {
-            let Some((method, path, length)) = read_head(&mut input)? else { return Ok(()) };
+            let Some(Head { method, path, length, host }) = read_head(&mut input)? else { return Ok(()) };
+            let peer = out.peer_addr()?;
+            let behind = self.welcome.as_ref().and_then(|w| w.gate.behind(peer));
+            let device = match (behind, peer) {
+                (Some(device), _) => device,
+                (None, SocketAddr::V4(peer)) => *peer.ip(),
+                _ => return Ok(()),
+            };
+            if let Some(w) = &self.welcome
+                && let Some(rest) = path.strip_prefix('/').and_then(|p| p.strip_prefix(WELCOME))
+                // Another site could use its own name for our address, to read along.
+                && host == self.host
+            {
+                self.welcome(w, device, &method, rest, length, &mut input, &mut out)?;
+                continue;
+            }
             let Some(route) = path.strip_prefix(&self.prefix) else {
                 return respond(&mut out, "404 Not Found", "text/plain", b"not found", true);
             };
             if let (Some((page, c)), "GET") = (&self.certificate, method.as_str()) {
+                // Agreeing comes first.
+                if let (Some(w), "certificate") = (&self.welcome, route)
+                    && !w.gate.shows(device)
+                {
+                    let to = format!("text/plain\r\nLocation: /{WELCOME}");
+                    respond(&mut out, "302 Found", &to, b"", false)?;
+                    continue;
+                }
                 if let ("certificate/off", SocketAddr::V4(device)) = (route, out.peer_addr()?) {
                     (c.off)(*device.ip());
                     respond(&mut out, "204 No Content", "text/plain", b"", false)?;
@@ -184,6 +239,45 @@ impl Shared {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn welcome(
+        &self,
+        w: &Welcome,
+        device: Ipv4Addr,
+        method: &str,
+        rest: &str,
+        length: u64,
+        input: &mut impl Read,
+        out: &mut TcpStream,
+    ) -> io::Result<()> {
+        if method == "GET" && rest.is_empty() {
+            let known = w.gate.device(device).map(|(_, d)| d).unwrap_or_default();
+            let state = serde_json::json!({
+                "choice": known.choice,
+                "user": known.user,
+                "holds": w.gate.holding,
+                "days": w.days,
+                "post": format!("/{WELCOME}/{}", w.secret),
+                "certificate": self.certificate.as_ref().map(|_| format!("{}certificate", self.prefix)),
+            });
+            // Nothing in it may end the script it is put in.
+            let page = WELCOME_PAGE.replace("__STATE__", &state.to_string().replace('<', "\\u003c"));
+            return respond(out, "200 OK", "text/html; charset=utf-8", page.as_bytes(), false);
+        }
+        if method == "POST" && length <= MAX_RESULT && rest.strip_prefix('/') == Some(&w.secret) {
+            let mut body = vec![0u8; length as usize];
+            input.read_exact(&mut body)?;
+            let done = serde_json::from_slice(&body).is_ok_and(|c: Chosen| w.gate.choose(device, c.choice, &c.user).is_ok());
+            if done && let (Some((_, c)), false) = (&self.certificate, w.gate.shows(device)) {
+                (c.off)(device);
+            }
+            let status = if done { "204 No Content" } else { "500 Internal Server Error" };
+            return respond(out, status, "text/plain", b"", false);
+        }
+        respond(out, "404 Not Found", "text/plain", b"not found", true)?;
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+
     /// Sends data until the phone has seen enough and hangs up.
     fn send_noise(&self, out: &mut TcpStream) -> io::Result<()> {
         out.write_all(
@@ -198,8 +292,17 @@ impl Shared {
     }
 }
 
-/// Reads a request line and headers. Returns method, path without query, and body length.
-fn read_head(input: &mut BufReader<TcpStream>) -> io::Result<Option<(String, String, u64)>> {
+pub struct Head {
+    pub method: String,
+    /// Without what comes after `?`.
+    pub path: String,
+    pub host: String,
+    /// Of the body.
+    pub length: u64,
+}
+
+/// Reads a request line and headers.
+pub fn read_head(input: &mut BufReader<TcpStream>) -> io::Result<Option<Head>> {
     let mut head = input.take(MAX_HEADER);
     let mut line = String::new();
     if head.read_line(&mut line)? == 0 {
@@ -209,7 +312,7 @@ fn read_head(input: &mut BufReader<TcpStream>) -> io::Result<Option<(String, Str
     let (Some(method), Some(target)) = (parts.next(), parts.next()) else { return Ok(None) };
     let method = method.to_string();
     let path = target.split('?').next().unwrap_or_default().to_string();
-    let mut length = 0;
+    let (mut length, mut host) = (0, String::new());
     loop {
         line.clear();
         if head.read_line(&mut line)? == 0 {
@@ -217,11 +320,12 @@ fn read_head(input: &mut BufReader<TcpStream>) -> io::Result<Option<(String, Str
         }
         let header = line.trim();
         if header.is_empty() {
-            return Ok(Some((method, path, length)));
+            return Ok(Some(Head { method, path, host, length }));
         }
-        if let Some((name, value)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
+        let Some((name, value)) = header.split_once(':') else { continue };
+        if name.eq_ignore_ascii_case("host") {
+            host = value.trim().into();
+        } else if name.eq_ignore_ascii_case("content-length") {
             match value.trim().parse() {
                 Ok(n) => length = n,
                 Err(_) => return Ok(None),
@@ -234,7 +338,7 @@ const CERTIFICATE: &str = "application/x-x509-ca-cert";
 const SAVE_CERTIFICATE: &str =
     "application/x-x509-ca-cert\r\nContent-Disposition: attachment; filename=\"hotspot-probe.crt\"";
 
-fn respond(out: &mut TcpStream, status: &str, kind: &str, body: &[u8], close: bool) -> io::Result<()> {
+pub fn respond(out: &mut TcpStream, status: &str, kind: &str, body: &[u8], close: bool) -> io::Result<()> {
     let connection = if close { "close" } else { "keep-alive" };
     let mut msg = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
@@ -268,7 +372,7 @@ mod tests {
     fn server() -> (Server, Receiver<Measurement>) {
         let (tx, rx) = channel();
         let c = Certificate { der: b"der".to_vec(), fingerprint: "AB CD".into(), check_url: "https://x/".into(), off: Box::new(|_| {}) };
-        (Server::start(Ipv4Addr::LOCALHOST, "tok", true, Some(c), tx).unwrap(), rx)
+        (Server::start(Ipv4Addr::LOCALHOST, "tok", true, Some(c), None, tx).unwrap(), rx)
     }
 
     fn request(s: &Server, raw: &[u8]) -> String {
@@ -302,8 +406,51 @@ mod tests {
         assert!(file.contains("\r\nContent-Disposition: attachment; ") && file.ends_with("\r\n\r\nder"), "{file}");
         assert!(request(&s, b"GET /tok/certificate/off HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 204"));
         let (tx, _rx) = channel();
-        let without = Server::start(Ipv4Addr::LOCALHOST, "tok", true, None, tx).unwrap();
+        let without = Server::start(Ipv4Addr::LOCALHOST, "tok", true, None, None, tx).unwrap();
         assert!(request(&without, b"GET /tok/hotspot-probe.crt HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn asks_before_showing() {
+        let folder = std::env::temp_dir().join(format!("hotspot-probe-welcome-{}", std::process::id()));
+        let gate = Gate::new(crate::store::Store::at(folder.clone()), true);
+        gate.is_at(Ipv4Addr::LOCALHOST, "02000000aa01");
+        let welcome = Welcome { gate: gate.clone(), days: 7, secret: "only-the-page".into() };
+        let off = Arc::new(AtomicUsize::new(0));
+        let counted = off.clone();
+        let off_too = Box::new(move |_| _ = counted.fetch_add(1, Relaxed));
+        let c = Certificate { der: vec![], fingerprint: "".into(), check_url: "".into(), off: off_too };
+        let s = Server::start(Ipv4Addr::LOCALHOST, "tok", true, Some(c), Some(welcome), channel().0).unwrap();
+        let get = |path: &str| request(&s, format!("GET {path} HTTP/1.1\r\nHost: {}\r\n\r\n", s.addr).as_bytes());
+        let post = |path: &str, body: &str| {
+            let head = format!("POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}", s.addr, body.len());
+            request(&s, format!("{head}\r\n\r\n{body}").as_bytes())
+        };
+        let page = get("/welcome");
+        assert!(page.contains("\"choice\":null") && page.contains("/tok/certificate") && !page.contains("__STATE__"), "{page}");
+        assert!(get("/tok/certificate").starts_with("HTTP/1.1 302"));
+        assert!(post("/welcome/guess", r#"{"choice":"show"}"#).starts_with("HTTP/1.1 404") && gate.holds(Ipv4Addr::LOCALHOST));
+        assert!(request(&s, b"GET /welcome HTTP/1.1\r\nHost: evil.example\r\n\r\n").starts_with("HTTP/1.1 404"));
+
+        let answer = post("/welcome/only-the-page", r#"{"choice":"show","user":"</script><b>"}"#);
+        assert!(answer.starts_with("HTTP/1.1 204") && gate.shows(Ipv4Addr::LOCALHOST), "{answer}");
+        assert!(get("/tok/certificate").starts_with("HTTP/1.1 200") && !get("/welcome").contains("</script><b>"));
+        assert_eq!(off.load(Relaxed), 0);
+        post("/welcome/only-the-page", r#"{"choice":"private"}"#);
+        assert!(!gate.shows(Ipv4Addr::LOCALHOST) && off.load(Relaxed) == 1);
+        // Through the proxy, the choice is the phone's and not this PC's.
+        let phone = Ipv4Addr::new(192, 168, 137, 20);
+        gate.is_at(phone, "02000000aa02");
+        let mut c = TcpStream::connect(s.addr).unwrap();
+        let _for_phone = gate.speaks_for(c.local_addr().unwrap(), phone);
+        let body = r#"{"choice":"show"}"#;
+        let head = format!("POST /welcome/only-the-page HTTP/1.1\r\nHost: {}\r\nContent-Length: {}", s.addr, body.len());
+        c.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).unwrap();
+        let mut answer = [0u8; 12];
+        c.read_exact(&mut answer).unwrap();
+        assert!(&answer == b"HTTP/1.1 204" && gate.shows(phone) && !gate.shows(Ipv4Addr::LOCALHOST));
+        assert!(post("/welcome/only-the-page", "nonsense").starts_with("HTTP/1.1 500"));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -343,7 +490,9 @@ mod tests {
         use crate::intercept::{Authority, Intercept};
         let folder = std::env::temp_dir().join(format!("hotspot-probe-page-{}", std::process::id()));
         let authority = Authority::load_or_create(&crate::store::Store::at(folder.clone())).unwrap();
-        std::fs::remove_dir_all(folder).unwrap();
+        let gate = Gate::new(crate::store::Store::at(folder.clone()), true);
+        gate.is_at(Ipv4Addr::LOCALHOST, "02000000aa01");
+        let welcome = Welcome { gate, days: 7, secret: "page".into() };
         let i = Intercept::start(authority, Ipv4Addr::LOCALHOST, "tok", false, channel().0).unwrap();
         let c = Certificate {
             der: i.certificate().to_vec(),
@@ -352,8 +501,10 @@ mod tests {
             off: Box::new(|_| {}),
         };
         let (tx, rx) = channel();
-        let s = Server::start(Ipv4Addr::LOCALHOST, "tok", true, Some(c), tx).unwrap();
-        println!("{}\n{}", s.url(), s.certificate_url());
-        println!("{:?}", rx.recv_timeout(Duration::from_secs(90)).expect("a result from the browser"));
+        let s = Server::start(Ipv4Addr::LOCALHOST, "tok", true, Some(c), Some(welcome), tx).unwrap();
+        println!("{}\n{}\n{}", s.url(), s.welcome_url(), s.certificate_url());
+        let result = rx.recv_timeout(Duration::from_secs(90));
+        std::fs::remove_dir_all(folder).unwrap();
+        println!("{:?}", result.expect("a result from the browser"));
     }
 }

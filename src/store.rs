@@ -1,7 +1,8 @@
-//! Small files that only this Windows user can read: the hotspot's fixed name and password,
-//! and the private key of the certificate.
+//! Small files that only this Windows user can read: the hotspot's fixed name and password, the
+//! private key of the certificate, the devices and the diverted sites.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::*;
@@ -36,8 +37,34 @@ impl Store {
         serde_json::from_slice(&protect(&sealed, false).ok()?).ok()
     }
 
+    /// Where bigger things can go.
+    pub fn folder(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// Changes something that another window may be changing too.
+    pub fn update<T, R>(&self, name: &str, change: impl FnOnce(&mut T) -> R) -> Res<R>
+    where
+        T: Default + serde::Serialize + serde::de::DeserializeOwned,
+    {
+        std::fs::create_dir_all(&self.0)?;
+        // Windows lets go of it when it is closed.
+        let turn = std::fs::File::create(self.0.join(format!("{name}.lock")))?;
+        turn.lock()?;
+        let mut value = self.load(name).unwrap_or_default();
+        let out = change(&mut value);
+        self.save(name, &value)?;
+        Ok(out)
+    }
+
+    /// Different after every change.
+    pub fn changed(&self, name: &str) -> Option<SystemTime> {
+        std::fs::metadata(self.0.join(name)).ok()?.modified().ok()
+    }
+
     /// Returns whether there was anything to remove.
     pub fn remove(&self, name: &str) -> Res<bool> {
+        let _ = std::fs::remove_file(self.0.join(format!("{name}.lock")));
         match std::fs::remove_file(self.0.join(name)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -79,6 +106,13 @@ mod tests {
         std::fs::write(folder.join("x"), b"damaged").unwrap();
         assert_eq!(s.load::<String>("x"), None);
         assert!(s.remove("x").unwrap() && !s.remove("x").unwrap());
+        std::thread::scope(|t| {
+            for _ in 0..8 {
+                t.spawn(|| s.update("n", |n: &mut u32| *n += 1).unwrap());
+            }
+        });
+        assert_eq!(s.load::<u32>("n"), Some(8));
+        assert!(s.changed("n").is_some() && s.remove("n").unwrap() && s.changed("n").is_none());
         std::fs::remove_dir(folder).unwrap();
     }
 }

@@ -20,6 +20,8 @@ features = [
     "Devices_Enumeration",
     "Devices_WiFiDirect",
     "Foundation",
+    "Foundation_Collections",
+    "Networking",
     "Networking_Connectivity",
     "Networking_NetworkOperators",
     "Security_Credentials",
@@ -36,7 +38,9 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Registry",
+    "Win32_System_Time",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ]
 
 [profile.release]

@@ -12,6 +12,9 @@ This is a tool for **your own devices, and for people who know and agree**.
 
 - It only sees devices that join the hotspot it starts, with the password it shows. It cannot look into other
   networks.
+- **Each device is asked first.** Until its user agrees, or you allow a device of your own that has no screen,
+  you only see its name and that it is there, not what it connects to. Someone can also use the internet without being shown, or change their mind
+  later, which deletes what was saved.
 - By default it shows names and ports, such as `example.com:443`. The contents of secure traffic stay secret.
 - Full web addresses need a certificate that the device's owner installs, and a button that the owner taps.
   Nothing on this side can turn that on for them.
@@ -26,15 +29,14 @@ hotspot-probe share    # a hotspot to use, with a fixed name and password
 hotspot-probe test     # a temporary hotspot, measured with a phone
 hotspot-probe check    # look at the hardware and settings, change nothing
 hotspot-probe stop     # turn off a hotspot that was left on
-hotspot-probe forget   # delete the saved name, password and certificate
+hotspot-probe forget   # delete everything that was saved
 ```
 
 Windows 11 on x64 is what it is tested on.
 
 ## See what devices connect to
 
-Add one of these to `share` or `test`. All three show the device, the site and the port, each
-combination once, on screen only.
+Add one of these to `share` or `test`. All three show the device, the site and the port.
 
 | | `--names` | `--redirect` | `--proxy` |
 |---|---|---|---|
@@ -44,6 +46,55 @@ combination once, on screen only.
 | How | gets a copy of every packet | all traffic goes through this program | devices send it their traffic |
 | Shows | every site and port, pings, failed connections | every site and port, failed connections | only apps that respect the proxy setting |
 | Full addresses with `--urls` | no | yes | yes |
+
+With `--redirect` a device has no internet until its user chooses, and most phones and laptops open the page for
+that by themselves, like on hotel Wi-Fi. With the other two you open the page through a QR code. A choice is
+remembered per device. `test` is for one phone in your own hand: it does not ask, and saves nothing.
+
+### Look through it
+
+`share` keeps what it sees for 7 days, on this PC only (`--no-log` turns that off). Older days are deleted while the
+hotspot is on and whenever you look at the log. None of this needs
+administrator, and it works while the hotspot is on in another window:
+
+```powershell
+hotspot-probe show                              # a page in the browser, with filters
+hotspot-probe log --device tv --since 12h       # the same in the terminal
+hotspot-probe log --failed --each               # every failed connection, with its time
+hotspot-probe devices
+hotspot-probe device 1a2b --name "TV" --user "Living room"
+```
+
+Sites are grouped by whom they belong to. How much data they took is only known with `--redirect` and
+`--proxy`. The log is found by the Windows user that started the hotspot, so if you become administrator with
+another account, use that account to read it.
+
+**For AI assistants**, everything has `--json`, and [skills/hotspot-probe](skills/hotspot-probe/SKILL.md) explains
+how to use it. It only takes up context when it is needed. Copy that folder to `~/.claude/skills` for Claude Code.
+
+### Have a site answered elsewhere
+
+Some devices stop working when their maker switches a service off. `divert` sends a site, or only some requests
+to it, to a server of your own, or answers right away:
+
+```powershell
+hotspot-probe divert add api.vendor.com http://192.168.1.5:8080           # web requests, to another server
+hotspot-probe divert add https://api.vendor.com/v1/status 'reply:200:{"ok":true}'   # one request, answered here
+hotspot-probe divert add mqtt.vendor.com:8883 192.168.1.5:8883            # anything else, byte for byte
+hotspot-probe divert remove api.vendor.com
+```
+
+It works with `--redirect` and `--proxy`, for devices that are shown, and rules can change while the hotspot is on.
+The log shows every request to such a site, which tells you what a replacement has to answer. The limits:
+
+- **Secure requests** only work if the device accepts this PC's certificate: because you installed it, or because
+  the device does not check. If it does check, the log says so, and nothing can be done from outside.
+  `host:port` targets pass secure traffic on untouched, so there the target needs a certificate the device accepts.
+- With `--redirect`, the name has to be looked up in the ordinary way. With Private DNS or another encrypted lookup,
+  the rule is not noticed.
+- Only TCP is sent elsewhere.
+
+### How names are found
 
 Names come from the start of each connection, which is readable in TLS, QUIC and plain HTTP. If there is
 none, the name the device looked up just before is used, or else the address. A site can hide its name
