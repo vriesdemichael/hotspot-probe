@@ -14,6 +14,11 @@ const MAX_START: usize = 32 * 1024;
 /// The name Cloudflare's sites show when the real one is encrypted.
 pub const HIDDEN: &str = "cloudflare-ech.com";
 
+/// Where Apple devices send what iCloud Private Relay hides: Safari, and all ordinary lookups.
+pub fn is_private_relay(name: &str) -> bool {
+    matches!(name, "mask.icloud.com" | "mask-h2.icloud.com")
+}
+
 /// A device that gets no answer tries again after about 1, 3 and 7 seconds.
 const NO_ANSWER: Duration = Duration::from_secs(6);
 
@@ -397,7 +402,10 @@ impl Names {
         const SYN: u8 = 2;
         const RST: u8 = 4;
         if flags & RST != 0 {
-            self.flows.remove(&id);
+            // iPhones end most connections like this, and what was used still has to get its name.
+            if !matches!(self.flows.get(&id), Some((State::Done(_), _))) {
+                self.flows.remove(&id);
+            }
             return None;
         }
         if flags & SYN != 0 {
@@ -546,6 +554,11 @@ mod tests {
             assert_eq!(n.packet(&parts[order[0]]), None);
             assert_eq!(n.packet(&parts[order[1]]), seen("www.example.com", 443, "secure"));
             assert_eq!(n.packet(&tcp(PHONE, SITE, first.wrapping_add(3000), 0x10, b"\x17\x03\x03")), None);
+            // The name outlives an abrupt end, but not the next connection from the same port.
+            n.packet(&tcp(PHONE, SITE, first.wrapping_add(3003), 4, &[]));
+            assert_eq!(n.known(&(6, a(PHONE), a(SITE))).as_deref(), Some("www.example.com"));
+            n.packet(&tcp(PHONE, SITE, 9, 2, &[]));
+            assert_eq!(n.known(&(6, a(PHONE), a(SITE))), None);
         }
     }
 

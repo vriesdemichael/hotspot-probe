@@ -40,6 +40,9 @@ What the words after a connection mean:
 
 A device that looks up a name that does not exist never connects, so it does not appear in the log.
 
+`mask.icloud.com` is iCloud Private Relay on an Apple device: sites opened in Safari are hidden behind it. The user can
+turn off "Limit IP Address Tracking" for this network on the device, under Settings > Wi-Fi > (i).
+
 ## Replace a service
 
 ```powershell

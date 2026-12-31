@@ -101,6 +101,9 @@ none, the name the device looked up just before is used, or else the address. A 
 (Encrypted Client Hello), and with Private DNS on the phone there is no lookup to fall back on. Only
 IPv4 is covered.
 
+An iPhone, iPad or Mac with iCloud Private Relay hides the sites opened in Safari: you only see `mask.icloud.com`.
+To see them, turn off "Limit IP Address Tracking" on the device, for this network only: Settings > Wi-Fi > (i).
+
 With `--proxy` on the Windows hotspot, a device without the setting still has internet, but is not shown.
 With `--mode direct --proxy` there is no other way out. The proxy uses port 8888 if that is free, so the
 setting on the device can stay. Remove it before using the device without this program.

@@ -675,6 +675,7 @@ fn measure(
     let mut waiting: Vec<String> = Vec::new();
     // What each device that is here chose, as last said here.
     let mut said: HashMap<String, Option<devices::Choice>> = HashMap::new();
+    let mut relayed: HashSet<String> = HashSet::new();
     let mut trouble = false;
     while !INTERRUPTED.load(Relaxed) {
         match keys.try_recv() {
@@ -715,7 +716,14 @@ fn measure(
                 println!("  ! Could not save to the log: {e}");
             }
             let all = gate.all();
-            said.retain(|key, _| present.iter().any(|(k, ..)| k == key));
+            said.retain(|key, _| {
+                let here = present.iter().any(|(k, ..)| k == key);
+                if !here {
+                    let name = all.get(key).map(|d| d.label(key)).unwrap_or_default();
+                    println!("  {}", clean(&format!("· {name} left the hotspot.")));
+                }
+                here
+            });
             for (key, ..) in &present {
                 let Some(d) = all.get(key) else { continue };
                 if let Some(news) = devices::news(&d.label(key), said.insert(key.clone(), d.choice), d) {
@@ -803,6 +811,13 @@ fn measure(
                 }
             }
             let label = e.device().map(|d| gate.label(d)).unwrap_or_default();
+            if let Event::Connection(s) = &e
+                && names::is_private_relay(&s.name)
+                && relayed.insert(label.clone())
+            {
+                println!("  {}", clean(&format!("! {label} uses iCloud Private Relay, which hides the sites opened in Safari.")));
+                println!("    To see them, turn off \"Limit IP Address Tracking\" on it: Settings > Wi-Fi > (i) next to this network.");
+            }
             if let Some(line) = screen.line(e, &label) {
                 println!("  {line}");
             }

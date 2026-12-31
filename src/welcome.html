@@ -28,6 +28,7 @@
 <h1 id="chosen"></h1>
 <p id="meaning"></p>
 <p id="online" hidden><strong>You can use the internet now.</strong> If this window does not close by itself, you can close it.</p>
+<p id="apple" hidden>Do you see <strong>Done</strong> at the top? Tap that. <strong>Cancel</strong> can make this device leave the Wi-Fi.</p>
 <p id="more" hidden><small>To also show full web addresses, <a href="certificate">install a certificate</a>. You never have to.</small></p>
 <a class="button" id="change">Change my choice</a>
 </main>
@@ -71,6 +72,7 @@ $('meaning').textContent = agreed
   ? 'The owner can now see which sites and services this device connects to.'
   : 'The owner cannot see here what this device connects to.';
 $('online').hidden = !state.holds;
+$('apple').hidden = !state.holds || !/iPhone|iPad|Macintosh/.test(navigator.userAgent);
 $('change').href = state.page;
 $('more').hidden = !state.certificate || !agreed;
 if (state.certificate) $('more').querySelector('a').href = state.certificate;
